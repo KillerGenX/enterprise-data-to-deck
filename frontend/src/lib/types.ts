@@ -1,0 +1,239 @@
+export type OutputLanguage = "id" | "en";
+export type CurrencyCode = "IDR" | "USD";
+export type ExecutionMode = "free_python" | "live_byok";
+export type DeckStatus = "INTAKE" | "DISCUSSING" | "OUTLINED" | "READY";
+export type DensityMode = "visual_crisp" | "balanced" | "executive_detail";
+export type ThemeId = "navy-emerald" | "clean-slate" | "editorial-ivory" | "corporate-dark" | "custom";
+export type SlideLayoutType =
+  | "cover"
+  | "kpi_grid"
+  | "chart_insight"
+  | "comparison_split"
+  | "data_table"
+  | "timeline_roadmap"
+  | "process_architecture"
+  | "executive_takeaways";
+export type ChartType = "bar" | "horizontal_bar" | "line" | "area" | "donut" | "none";
+
+export interface SellerCompanyProfile {
+  company_name: string;
+  business_unit: string;
+  tagline: string;
+  core_offerings: string[];
+  key_differentiators: string[];
+  certifications_sla: string;
+  presenter_team: string;
+  updated_at?: string;
+}
+
+export interface VaultSummary {
+  user_id: string;
+  default_provider: "gemini" | "vertex" | "openai";
+  embedding_mode: "local_free" | "byok_api";
+  has_gemini_key: boolean;
+  gemini_key_masked: string;
+  gemini_model: string;
+  has_openai_key: boolean;
+  openai_key_masked: string;
+  openai_base_url: string;
+  openai_model: string;
+  has_vertex_key?: boolean;
+  vertex_service_account_email?: string;
+  vertex_project_id?: string;
+  vertex_location?: string;
+  vertex_model?: string;
+  shared_suite_vault?: boolean;
+}
+
+export interface LearnedMemoryItem {
+  memory_id: string;
+  account_id: string;
+  company_name: string;
+  industry: string;
+  memory_type: string;
+  summary: string;
+  created_at: string;
+}
+
+export interface SuiteSyncData {
+  seller_profile?: SellerCompanyProfile;
+  profile_sync_status?: string;
+  rate_card_source: string;
+  rate_card_count: number;
+  rate_card: Array<{
+    service_id: string;
+    name: string;
+    treatment: string;
+    billing_model: string;
+    uom: string;
+    otc_idr: number;
+    mrc_idr: number;
+    margin_pct: number;
+    notes?: string;
+  }>;
+  kb_source: string;
+  kb_count: number;
+  kb_documents: Array<{
+    doc_id: string;
+    filename: string;
+    source_type: string;
+    page_count: number;
+    chunk_count: number;
+    embedding_mode: string;
+    preview?: string;
+  }>;
+  memory_sync_status?: string;
+  memories_count?: number;
+  memories?: LearnedMemoryItem[];
+}
+
+export interface DeckSourceItem {
+  source_id: string;
+  filename: string;
+  source_type: "excel" | "csv" | "json" | "pdf" | "docx" | "pptx" | "url" | "text";
+  row_count: number;
+  page_count: number;
+  char_count: number;
+  excerpt: string;
+  table_names: string[];
+}
+
+export interface DuckDbColumnProfile {
+  name: string;
+  dtype: string;
+  null_pct: number;
+  distinct_count: number;
+  sample_values: string[];
+  min_val?: number | null;
+  max_val?: number | null;
+  sum_val?: number | null;
+  avg_val?: number | null;
+}
+
+export interface DuckDbTableSummary {
+  table_name: string;
+  source_filename: string;
+  row_count: number;
+  col_count: number;
+  columns: DuckDbColumnProfile[];
+  preview_rows: Array<Record<string, unknown>>;
+  auto_kpis: Array<{ label: string; value: string; detail?: string }>;
+  suggested_questions: string[];
+}
+
+export interface DiscussionMessage {
+  msg_id: string;
+  role: "assistant" | "user";
+  content: string;
+  quick_replies: string[];
+  timestamp: string;
+}
+
+export interface LockedDeckBrief {
+  audience: string;
+  goal: string;
+  core_thesis: string;
+  data_angles: string[];
+  constraints: string[];
+  slide_count: number;
+  density: DensityMode;
+  output_language: OutputLanguage;
+  currency: CurrencyCode;
+  theme_id: ThemeId;
+  brand_color: string;
+  brand_name: string;
+  brand_logo_data_url: string;
+  confirmed: boolean;
+}
+
+export interface OutlineSlideItem {
+  slide_number: number;
+  layout: SlideLayoutType;
+  action_title: string;
+  objective: string;
+  key_points: string[];
+  chart_type: ChartType;
+  sql_query: string;
+  pinned_chart_data?: Record<string, unknown> | null;
+}
+
+export interface ChartPoint {
+  label: string;
+  value: number;
+  secondary_value?: number | null;
+}
+
+export interface SqlExploreResponse {
+  question: string;
+  sql_executed: string;
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  row_count: number;
+  chart_type: ChartType;
+  chart_series: ChartPoint[];
+  insight_summary: string;
+  provider_used?: string;
+  warning?: string;
+}
+
+export interface DeckSlide {
+  slide_number: number;
+  layout: SlideLayoutType;
+  action_title: string;
+  subtitle: string;
+  kicker: string;
+  key_metric_label: string;
+  key_metric_value: string;
+  bullets: string[];
+  kpi_cards: Array<{ label: string; value: string; delta?: string }>;
+  chart_type: ChartType;
+  chart_title: string;
+  chart_unit: string;
+  chart_series: ChartPoint[];
+  table_headers: string[];
+  table_rows: string[][];
+  left_column: { title?: string; items?: string[] };
+  right_column: { title?: string; items?: string[] };
+  timeline_items: Array<{ phase: string; owner: string; milestone: string }>;
+  speaker_notes: string;
+  data_verified: boolean;
+  source_note: string;
+}
+
+export interface DeckProjectRecord {
+  deck_id: string;
+  user_id: string;
+  title: string;
+  status: DeckStatus;
+  sources: DeckSourceItem[];
+  raw_corpus: string;
+  tables: DuckDbTableSummary[];
+  discussion: DiscussionMessage[];
+  brief: LockedDeckBrief;
+  outline: OutlineSlideItem[];
+  slides: DeckSlide[];
+  quality_score: number | null;
+  critique_notes: string[];
+  memory_sources_used: string[];
+  llm_provider_used: string;
+  llm_warning: string;
+  revision_count: number;
+  pii_redacted_count: number;
+  custom_template_filename: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DeckPortfolioMetrics {
+  total_decks: number;
+  ready_decks: number;
+  total_slides_generated: number;
+  total_datasets_indexed: number;
+  avg_quality_score: number | null;
+}
+
+export interface ToastItem {
+  id: string;
+  type: "success" | "error" | "info";
+  message: string;
+}
