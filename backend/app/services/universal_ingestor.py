@@ -9,25 +9,30 @@ Accepts ANY combination of:
 
 from __future__ import annotations
 
+import email.policy
+import html
 import io
 import ipaddress
 import re
 import socket
 import uuid
+from email.parser import BytesParser
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 from docx import Document
 from pptx import Presentation
-from pypdf import PdfReader
 
+from app.core.llm_provider import LiveLLMClient
 from app.schemas.deck import DeckSourceItem, DuckDbTableSummary
 from app.services.duckdb_engine import ingest_tabular_file, profile_deck_tables
 from app.services.pii_guardrail import redact_pii
 
-TABULAR_EXTS = {".xlsx", ".xlsm", ".csv", ".tsv", ".json"}
-DOC_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".md", ".eml", ".html", ".htm", ".log"}
+TABULAR_EXTS = {".xlsx", ".xlsm", ".csv", ".tsv", ".json", ".jsonl", ".ndjson"}
+DOC_EXTS = {".pdf", ".docx", ".pptx", ".eml", ".txt", ".md"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
 
 def _is_safe_public_url(url: str) -> bool:
@@ -56,39 +61,119 @@ def fetch_public_url_text(url: str) -> tuple[str, str]:
     if not clean_url or not _is_safe_public_url(clean_url):
         return "", ""
     try:
-        with httpx.Client(timeout=12.0, follow_redirects=True) as client:
-            resp = client.get(
-                clean_url,
-                headers={"User-Agent": "DeckArchitect-UniversalIngestor/1.0"},
-            )
-        if resp.status_code >= 400:
+        current_url = clean_url
+        resp = None
+        with httpx.Client(timeout=12.0, follow_redirects=False) as client:
+            for _ in range(3):
+                resp = client.get(current_url, headers={"User-Agent": "DeckArchitect-UniversalIngestor/1.0"})
+                if resp.is_redirect:
+                    next_url = resp.headers.get("Location")
+                    if not next_url:
+                        break
+                    next_url = str(httpx.URL(current_url).join(next_url))
+                    if not _is_safe_public_url(next_url):
+                        return "", ""
+                    current_url = next_url
+                else:
+                    break
+                    
+        if not resp or resp.status_code >= 400:
             return "", ""
-        html = resp.text[:150000]
-        title_match = re.search(r"<title[^>]*>(.*?)</title>", html, flags=re.IGNORECASE | re.DOTALL)
+        html_text = resp.text[:150000]
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", html_text, flags=re.IGNORECASE | re.DOTALL)
         title = re.sub(r"\s+", " ", title_match.group(1)).strip()[:120] if title_match else clean_url
-        cleaned = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", html, flags=re.IGNORECASE | re.DOTALL)
+        cleaned = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", html_text, flags=re.IGNORECASE | re.DOTALL)
         cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+        cleaned = html.unescape(cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         return cleaned[:20000], title
     except Exception:
         return "", ""
 
 
-def extract_document_text(filename: str, raw_bytes: bytes) -> tuple[str, int, str]:
-    """Extract readable text from PDF, DOCX, PPTX, or plain text files.
-
-    Returns `(text, page_or_slide_count, source_type)`.
-    """
+def extract_document_text(filename: str, raw_bytes: bytes, user_creds: dict[str, str] | None = None) -> tuple[str, int, str]:
+    """Extract readable text from PDF, DOCX, PPTX, Images, or plain text files."""
     ext = Path(filename).suffix.lower()
 
     if ext == ".pdf":
-        reader = PdfReader(io.BytesIO(raw_bytes))
-        pages: list[str] = []
-        for idx, page in enumerate(reader.pages[:80], start=1):
-            t = (page.extract_text() or "").strip()
-            if t:
-                pages.append(f"[Page {idx}]\n{t}")
-        return "\n\n".join(pages)[:45000], max(1, len(reader.pages)), "pdf"
+        text_out = []
+        page_count = 0
+        try:
+            import fitz
+            doc = fitz.open("pdf", raw_bytes)
+            page_count = min(len(doc), 300)
+            llm_client = LiveLLMClient()
+            can_ocr = llm_client.is_live_ready(user_creds)
+            ocr_count = 0
+            
+            for i in range(page_count):
+                page = doc[i]
+                page_text = page.get_text("text").strip()
+                if len(page_text) < 40 and can_ocr and ocr_count < 15:
+                    try:
+                        pix = page.get_pixmap(dpi=150)
+                        img_bytes = pix.tobytes("png")
+                        ocr_text, _ = llm_client.generate_vision_ocr(
+                            img_bytes, "image/png", 
+                            "Extract all KPI numbers, chart values, table rows, headings, and insights cleanly in structured Markdown.",
+                            user_creds
+                        )
+                        if ocr_text:
+                            page_text = ocr_text
+                        ocr_count += 1
+                    except Exception:
+                        pass
+                if page_text:
+                    text_out.append(f"[Halaman {i+1}]\n{page_text}")
+            doc.close()
+            return "\n\n".join(text_out)[:45000], max(1, page_count), "pdf"
+        except ImportError:
+            try:
+                from pypdf import PdfReader
+                reader = PdfReader(io.BytesIO(raw_bytes))
+                page_count = min(len(reader.pages), 300)
+                for idx, page in enumerate(reader.pages[:page_count], start=1):
+                    t = (page.extract_text() or "").strip()
+                    if t:
+                        text_out.append(f"[Halaman {idx}]\n{t}")
+                return "\n\n".join(text_out)[:45000], max(1, page_count), "pdf"
+            except Exception:
+                pass
+        return "", 1, "pdf"
+
+    if ext in IMAGE_EXTS:
+        llm_client = LiveLLMClient()
+        if llm_client.is_live_ready(user_creds):
+            try:
+                mime_type = "image/png"
+                if ext in (".jpg", ".jpeg"): mime_type = "image/jpeg"
+                elif ext == ".webp": mime_type = "image/webp"
+                ocr_text, _ = llm_client.generate_vision_ocr(
+                    raw_bytes, mime_type,
+                    "Extract all KPI numbers, chart values, table rows, headings, and insights cleanly in structured Markdown.",
+                    user_creds
+                )
+                if ocr_text:
+                    return ocr_text[:45000], 1, "image"
+            except Exception:
+                pass
+        return "[Image attached: filename (enable Live AI BYOK for Vision OCR extraction)]", 1, "image"
+
+    if ext == ".eml":
+        msg = BytesParser(policy=email.policy.default).parsebytes(raw_bytes)
+        subj = msg.get("subject", "")
+        from_ = msg.get("from", "")
+        to_ = msg.get("to", "")
+        date_ = msg.get("date", "")
+        body = msg.get_body(preferencelist=("plain", "html"))
+        body_text = body.get_content() if body else ""
+        if body and body.get_content_type() == "text/html":
+            body_text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", body_text, flags=re.IGNORECASE | re.DOTALL)
+            body_text = re.sub(r"<[^>]+>", " ", body_text)
+            body_text = html.unescape(body_text)
+            body_text = re.sub(r"\s+", " ", body_text).strip()
+        out = f"Subject: {subj}\nFrom: {from_}\nTo: {to_}\nDate: {date_}\n\n{body_text}"
+        return out[:45000], 1, "email"
 
     if ext == ".docx":
         doc = Document(io.BytesIO(raw_bytes))
@@ -141,6 +226,7 @@ def ingest_universal_inputs(
     prompt: str = "",
     url: str = "",
     files: list[tuple[str, bytes]] | None = None,
+    user_creds: dict[str, str] | None = None,
 ) -> tuple[list[DeckSourceItem], str, list[DuckDbTableSummary], int]:
     """Process any combination of prompt text, URL, and uploaded files into sources + DuckDB."""
     sources: list[DeckSourceItem] = []
@@ -179,6 +265,19 @@ def ingest_universal_inputs(
                 )
             )
             corpus_parts.append(f"=== WEB SOURCE: {url.strip()} ===\n{sanitized_url_text[:12000]}")
+        else:
+            sources.append(
+                DeckSourceItem(
+                    source_id=f"src-{uuid.uuid4().hex[:8]}",
+                    filename=url.strip()[:80],
+                    source_type="url",
+                    char_count=0,
+                    excerpt="[Warning: Failed to fetch URL or URL blocked by SSRF protection]",
+                )
+            )
+
+    used_table_names = set()
+    multi_file = len(files or []) > 1
 
     for filename, raw_bytes in files or []:
         if not filename or not raw_bytes:
@@ -186,7 +285,9 @@ def ingest_universal_inputs(
         ext = Path(filename).suffix.lower()
 
         if ext in TABULAR_EXTS:
-            table_names, row_count, excerpt = ingest_tabular_file(deck_id, filename, raw_bytes)
+            table_names, row_count, excerpt = ingest_tabular_file(
+                deck_id, filename, raw_bytes, used_table_names=used_table_names, multi_file=multi_file
+            )
             stype = "excel" if ext in {".xlsx", ".xlsm"} else ("csv" if ext in {".csv", ".tsv"} else "json")
             sources.append(
                 DeckSourceItem(
@@ -201,9 +302,9 @@ def ingest_universal_inputs(
             )
             if excerpt:
                 corpus_parts.append(f"=== TABULAR DATASET: {filename} ===\n{excerpt}")
-        else:
+        elif ext in DOC_EXTS or ext in IMAGE_EXTS:
             try:
-                text, pages, stype = extract_document_text(filename, raw_bytes)
+                text, pages, stype = extract_document_text(filename, raw_bytes, user_creds=user_creds)
             except Exception as exc:
                 text, pages, stype = f"[Extraction warning for {filename}: {exc}]", 1, "text"
             sanitized_res = redact_pii(text)
@@ -213,7 +314,7 @@ def ingest_universal_inputs(
                 DeckSourceItem(
                     source_id=f"src-{uuid.uuid4().hex[:8]}",
                     filename=filename,
-                    source_type=stype,  # type: ignore[arg-type]
+                    source_type=stype,
                     page_count=pages,
                     char_count=len(sanitized_text),
                     excerpt=sanitized_text[:240],
@@ -221,7 +322,24 @@ def ingest_universal_inputs(
             )
             if sanitized_text:
                 corpus_parts.append(f"=== DOCUMENT: {filename} ({pages} pages/slides) ===\n{sanitized_text[:16000]}")
+        else:
+            sources.append(
+                DeckSourceItem(
+                    source_id=f"src-{uuid.uuid4().hex[:8]}",
+                    filename=filename,
+                    source_type="text",
+                    char_count=0,
+                    excerpt=f"[Warning: Unknown binary extension '{ext}' skipped. Provide tabular or doc files.]",
+                )
+            )
 
     tables = profile_deck_tables(deck_id)
-    combined_corpus = "\n\n".join(corpus_parts)[:55000]
+    for t in tables:
+        if t.preview_rows:
+            for row_dict in t.preview_rows:
+                for k, v in row_dict.items():
+                    if isinstance(v, str):
+                        row_dict[k] = redact_pii(v).sanitized_text
+
+    combined_corpus = "\n\n".join(corpus_parts)[:120000]
     return sources, combined_corpus, tables, pii_total

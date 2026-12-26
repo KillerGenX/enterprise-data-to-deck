@@ -213,6 +213,8 @@ class CredentialVault:
         access_token: str = "",
         default_provider: Literal["gemini", "vertex", "openai"] = "gemini",
         embedding_mode: Literal["local_free", "byok_api"] = "local_free",
+        routing_mode: Literal["single", "smart_multi"] = "smart_multi",
+        fast_model: str | None = None,
         gemini_api_key: str | None = None,
         openai_api_key: str | None = None,
         openai_base_url: str | None = None,
@@ -246,6 +248,8 @@ class CredentialVault:
         )
 
         payload = {
+            "routing_mode": routing_mode,
+            "fast_model": fast_model.strip() if fast_model is not None else existing.get("fast_model", ""),
             "gemini_api_key": gemini_api_key.strip() if gemini_api_key is not None else existing.get("gemini_api_key", ""),
             "openai_api_key": openai_api_key.strip() if openai_api_key is not None else existing.get("openai_api_key", ""),
             "openai_base_url": (
@@ -296,6 +300,8 @@ class CredentialVault:
                 cloud.setdefault("vertex_project_id", "")
                 cloud.setdefault("vertex_location", "global")
                 cloud.setdefault("vertex_model", "gemini-2.5-flash")
+                cloud.setdefault("routing_mode", "smart_multi")
+                cloud.setdefault("fast_model", "")
                 return cloud
         with self._connect() as conn:
             row = conn.execute(
@@ -323,6 +329,8 @@ class CredentialVault:
         decrypted.setdefault("vertex_project_id", "")
         decrypted.setdefault("vertex_location", "global")
         decrypted.setdefault("vertex_model", "gemini-2.5-flash")
+        decrypted.setdefault("routing_mode", "smart_multi")
+        decrypted.setdefault("fast_model", "")
         return decrypted
 
     def get_masked_summary(self, user_id: str, access_token: str = "") -> dict[str, str | bool]:
@@ -350,6 +358,8 @@ class CredentialVault:
             "vertex_project_id": creds.get("vertex_project_id", ""),
             "vertex_location": creds.get("vertex_location", "global"),
             "vertex_model": creds.get("vertex_model", "gemini-2.5-flash"),
+            "routing_mode": creds.get("routing_mode", "smart_multi"),
+            "fast_model": creds.get("fast_model", ""),
             "shared_suite_vault": bool(access_token and self.settings.supabase_configured),
         }
 

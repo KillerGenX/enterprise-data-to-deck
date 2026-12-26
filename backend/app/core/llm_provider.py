@@ -10,6 +10,7 @@ Features:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import ipaddress
 import json
@@ -17,7 +18,7 @@ import logging
 import re
 import socket
 import time
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -397,38 +398,57 @@ class LiveLLMClient:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
 
-    def resolve_provider(self, user_creds: dict[str, str] | None = None) -> tuple[str, str, str, str]:
+    def resolve_provider(self, user_creds: dict[str, str] | None = None, tier: Literal["fast", "deep"] = "deep") -> tuple[str, str, str, str]:
         creds = user_creds or {}
         provider = creds.get("default_provider") or self.settings.llm_provider
+        
         if provider == "vertex":
             sa_json = creds.get("vertex_service_account_json") or ""
             model = (creds.get("vertex_model") or "gemini-2.5-flash").removeprefix("models/").strip()
             project = (creds.get("vertex_project_id") or "").strip()
             location = (creds.get("vertex_location") or "global").strip()
-            return ("vertex", sa_json, model, f"{project}|{location}")
-        if provider == "gemini":
-            api_key = creds.get("gemini_api_key") or self.settings.gemini_api_key
+            base_url = f"{project}|{location}"
+        elif provider == "gemini":
+            sa_json = creds.get("gemini_api_key") or self.settings.gemini_api_key
             model = (creds.get("gemini_model") or self.settings.gemini_model).removeprefix("models/").strip()
-            return ("gemini", api_key, model, "")
-        api_key = creds.get("openai_api_key") or self.settings.openai_api_key
-        model = (creds.get("openai_model") or self.settings.openai_model).strip()
-        base_url = (creds.get("openai_base_url") or self.settings.openai_base_url).rstrip("/")
-        return ("openai", api_key, model, base_url)
+            base_url = ""
+        else:
+            sa_json = creds.get("openai_api_key") or self.settings.openai_api_key
+            model = (creds.get("openai_model") or self.settings.openai_model).strip()
+            base_url = (creds.get("openai_base_url") or self.settings.openai_base_url).rstrip("/")
+        
+        if creds.get("routing_mode", "smart_multi") == "smart_multi" and tier == "fast":
+            fast_mod = creds.get("fast_model", "").strip()
+            if fast_mod:
+                model = fast_mod
+            else:
+                low = model.lower()
+                if provider in ("vertex", "gemini"):
+                    if "pro" in low or "gemini-4" in low or "gemini-3" in low:
+                        model = "gemini-2.5-flash"
+                elif provider == "openai":
+                    if low in ("gpt-4o", "o3", "o4", "gpt-4.1"):
+                        model = "gpt-4o-mini"
+                        
+        return (provider, sa_json, model, base_url)
 
     def is_live_ready(self, user_creds: dict[str, str] | None = None) -> bool:
         _, api_key, _, _ = self.resolve_provider(user_creds)
         return bool(api_key)
 
-    def generate_json(
+    def _generate_json_internal(
         self,
+        provider: str,
+        api_key: str,
+        model: str,
+        base_url: str,
         system_prompt: str,
         user_prompt: str,
-        user_creds: dict[str, str] | None = None,
         use_web_search: bool = False,
         max_tokens: int = 8192,
         temperature: float = 0.25,
+        tier: Literal["fast", "deep"] = "deep",
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-        provider, api_key, model, base_url = self.resolve_provider(user_creds)
         if not api_key:
             return None, {"mode": "free_python", "error": "No BYOK API key or Service Account saved in API Keys vault.", "pii_redacted": 0}
 
@@ -438,6 +458,7 @@ class LiveLLMClient:
             "model": model,
             "grounded_search": False,
             "pii_redacted": sanitized.report.total_redactions,
+            "tier": tier,
         }
 
         try:
@@ -465,7 +486,7 @@ class LiveLLMClient:
                     url_beta = url
                     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
 
-                eff_max_tokens = max(max_tokens, 16384)
+                eff_max_tokens = max(max_tokens, 8192) if tier == "fast" else max(max_tokens, 16384)
 
                 def _build_gemini_payload(with_search: bool, with_json_mime: bool) -> dict[str, Any]:
                     gen_cfg: dict[str, Any] = {"temperature": temperature, "maxOutputTokens": eff_max_tokens}
@@ -493,7 +514,7 @@ class LiveLLMClient:
 
                 effective_search = use_web_search and not (provider == "vertex" and "gemini-4" in model.lower())
                 t_llm = time.perf_counter()
-                print(f"[RFP LLM CALL] {provider}:{model} search={effective_search} max_out={eff_max_tokens}", flush=True)
+                print(f"[DECK LLM CALL] {provider}:{model} tier={tier} search={effective_search} max_out={eff_max_tokens}", flush=True)
                 if effective_search:
                     try:
                         with httpx.Client(timeout=httpx.Timeout(55.0, connect=15.0, write=15.0, pool=15.0)) as sc:
@@ -522,7 +543,7 @@ class LiveLLMClient:
                         pass
                     label_p = "Vertex AI" if provider == "vertex" else "Gemini"
                     meta["error"] = f"{label_p} HTTP {resp.status_code} ({model}): {err_detail or 'request rejected'}"
-                    print(f"[RFP LLM ERROR] {meta['error']}", flush=True)
+                    print(f"[DECK LLM ERROR] {meta['error']} tier={tier}", flush=True)
                     return None, meta
 
                 data = resp.json()
@@ -534,7 +555,7 @@ class LiveLLMClient:
                     label_p = "Vertex AI" if provider == "vertex" else "Gemini"
                     meta["error"] = f"{label_p} ({model}) returned non-JSON ({len(text)} chars, finish={finish_reason or 'unknown'})."
                 else:
-                    print(f"[RFP LLM OK] {provider}:{model} {dt_llm:.1f}s chars={len(text)} finish={finish_reason or 'STOP'}", flush=True)
+                    print(f"[DECK LLM OK] {provider}:{model} tier={tier} {dt_llm:.1f}s chars={len(text)} finish={finish_reason or 'STOP'}", flush=True)
                 meta["mode"] = "live_byok" if parsed else "fallback_free_python"
                 return parsed, meta
 
@@ -544,7 +565,7 @@ class LiveLLMClient:
             payload: dict[str, Any] = {
                 "model": model,
                 "temperature": temperature,
-                "max_tokens": min(max_tokens, 8192),
+                "max_tokens": min(max_tokens, 16384),
                 "response_format": {"type": "json_object"},
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -573,8 +594,30 @@ class LiveLLMClient:
         except Exception as exc:
             meta["error"] = f"LLM error ({model}): {exc.__class__.__name__}: {str(exc)[:180]}"
             meta["mode"] = "fallback_free_python"
-            print(f"[RFP LLM EXCEPTION] {meta['error']}", flush=True)
+            print(f"[DECK LLM ERROR] {meta['error']} tier={tier}", flush=True)
             return None, meta
+
+    def generate_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        user_creds: dict[str, str] | None = None,
+        use_web_search: bool = False,
+        max_tokens: int = 8192,
+        temperature: float = 0.25,
+        tier: Literal["fast", "deep"] = "deep",
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        provider, api_key, model, base_url = self.resolve_provider(user_creds, tier)
+        parsed, meta = self._generate_json_internal(
+            provider, api_key, model, base_url, system_prompt, user_prompt, use_web_search, max_tokens, temperature, tier
+        )
+        if tier == "fast" and not parsed and meta.get("error") and ("HTTP 404" in meta["error"] or "HTTP 400" in meta["error"]):
+            print(f"[DECK LLM WARNING] Fast model {model} failed, retrying with deep tier...", flush=True)
+            provider, api_key, model, base_url = self.resolve_provider(user_creds, "deep")
+            parsed, meta = self._generate_json_internal(
+                provider, api_key, model, base_url, system_prompt, user_prompt, use_web_search, max_tokens, temperature, "deep"
+            )
+        return parsed, meta
 
     def generate_json_strict(
         self,
@@ -584,6 +627,7 @@ class LiveLLMClient:
         use_web_search: bool = False,
         max_tokens: int = 16384,
         temperature: float = 0.25,
+        tier: Literal["fast", "deep"] = "deep",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         parsed, meta = self.generate_json(
             system_prompt,
@@ -592,6 +636,7 @@ class LiveLLMClient:
             use_web_search=use_web_search,
             max_tokens=max_tokens,
             temperature=temperature,
+            tier=tier,
         )
         if parsed and isinstance(parsed, dict):
             return parsed, meta
@@ -610,9 +655,328 @@ class LiveLLMClient:
                 use_web_search=False,
                 max_tokens=max(max_tokens, 20480),
                 temperature=0.2,
+                tier=tier,
             )
             if parsed2 and isinstance(parsed2, dict):
                 return parsed2, meta2
             err_first = str(meta2.get("error") or err_first)
 
         raise RuntimeError(err_first or "Live AI did not return a valid JSON response.")
+
+    def generate_vision_ocr(self, image_bytes: bytes, mime_type: str, prompt: str, user_creds: dict[str, str] | None = None) -> tuple[str, dict[str, Any]]:
+        provider, api_key, model, base_url = self.resolve_provider(user_creds, "fast")
+        if not api_key:
+            return "", {"error": "No BYOK API key"}
+        b64 = base64.b64encode(image_bytes).decode("utf-8")
+        meta = {"provider": provider, "model": model}
+        if provider in ("gemini", "vertex"):
+            if provider == "vertex":
+                proj_override, loc_raw = (base_url.split("|", 1) + ["global"])[:2]
+                access_token, eff_project, _ = mint_vertex_access_token(api_key, proj_override)
+                loc, host = _vertex_host(loc_raw)
+                url = f"https://{host}/v1/projects/{eff_project}/locations/{loc}/publishers/google/models/{model}:generateContent"
+                headers = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
+            else:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+            payload = {
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        {"text": prompt},
+                        {"inlineData": {"mimeType": mime_type, "data": b64}}
+                    ]
+                }],
+                "generationConfig": {"temperature": 0.1}
+            }
+            try:
+                with httpx.Client(timeout=45.0) as client:
+                    resp = client.post(url, headers=headers, json=payload)
+                if resp.status_code == 200:
+                    text = _extract_gemini_text(resp.json())
+                    return text, meta
+                return "", {"error": f"HTTP {resp.status_code}"}
+            except Exception as e:
+                return "", {"error": str(e)}
+        else:
+            url = f"{base_url}/chat/completions"
+            headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+            payload = {
+                "model": model,
+                "temperature": 0.1,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}}
+                    ]
+                }]
+            }
+            try:
+                with httpx.Client(timeout=45.0) as client:
+                    resp = client.post(url, headers=headers, json=payload)
+                if resp.status_code == 200:
+                    text = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "")
+                    return text, meta
+                return "", {"error": f"HTTP {resp.status_code}"}
+            except Exception as e:
+                return "", {"error": str(e)}
+
+    def generate_embedding_768(self, text: str, user_creds: dict[str, str] | None = None) -> list[float] | None:
+        provider, api_key, model, base_url = self.resolve_provider(user_creds)
+        if not api_key or provider == "openai":
+            return None
+        if provider in ("gemini", "vertex"):
+            if provider == "vertex":
+                proj_override, loc_raw = (base_url.split("|", 1) + ["global"])[:2]
+                access_token, eff_project, _ = mint_vertex_access_token(api_key, proj_override)
+                loc, host = _vertex_host(loc_raw)
+                url = f"https://{host}/v1/projects/{eff_project}/locations/{loc}/publishers/google/models/text-embedding-004:predict"
+                headers = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
+                payload = {"instances": [{"content": text[:8000]}]}
+            else:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:embedContent"
+                headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+                payload = {"model": "models/text-embedding-004", "content": {"parts": [{"text": text[:8000]}]}}
+            try:
+                with httpx.Client(timeout=10.0) as client:
+                    resp = client.post(url, headers=headers, json=payload)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if provider == "vertex":
+                        emb = data.get("predictions", [{}])[0].get("embeddings", {}).get("values", [])
+                    else:
+                        emb = data.get("embedding", {}).get("values", [])
+                    if emb and len(emb) == 768:
+                        return emb
+            except Exception:
+                pass
+        return None
+
+    def generate_image(
+        self,
+        prompt: str,
+        style: str = "cinematic_photo",
+        aspect_ratio: str = "16:9",
+        user_creds: dict[str, str] | None = None,
+    ) -> tuple[bytes | None, str, dict[str, Any]]:
+        """Generate a high-resolution visual via Vertex AI Imagen/Gemini, Gemini AI Studio, or OpenAI-compatible API.
+
+        Always returns `(image_bytes, mime_type, meta)` on success, or `(None, "", {"error": ..., "provider": ...})`
+        gracefully without raising uncaught exceptions.
+        """
+        provider, api_key, _model, base_url = self.resolve_provider(user_creds, "deep")
+        if not api_key:
+            return None, "", {"error": "No BYOK API key or Service Account saved in API Keys vault.", "provider": provider}
+
+        clean_prompt = redact_pii((prompt or "").strip()).sanitized_text
+        if not clean_prompt:
+            return None, "", {"error": "Empty image prompt.", "provider": provider}
+
+        ratio = (aspect_ratio or "16:9").strip()
+        if ratio not in ("16:9", "4:3", "3:2", "1:1", "9:16", "2:3", "3:4"):
+            ratio = "16:9"
+
+        t0 = time.perf_counter()
+        meta: dict[str, Any] = {"provider": provider, "style": style, "aspect_ratio": ratio}
+        print(f"[DECK IMG CALL] provider={provider} style={style} ratio={ratio} prompt_len={len(clean_prompt)}", flush=True)
+
+        def _parse_imagen_response(data: dict[str, Any]) -> tuple[bytes | None, str]:
+            preds = data.get("predictions") or []
+            if not preds or not isinstance(preds[0], dict):
+                return None, ""
+            b64_data = str(preds[0].get("bytesBase64Encoded") or "")
+            if not b64_data:
+                return None, ""
+            mime = str(preds[0].get("mimeType") or "image/png").strip() or "image/png"
+            try:
+                raw = base64.b64decode(b64_data)
+                return (raw, mime) if raw else (None, "")
+            except Exception:
+                return None, ""
+
+        def _parse_gemini_inline_image(data: dict[str, Any]) -> tuple[bytes | None, str]:
+            for cand in data.get("candidates") or []:
+                parts = (cand.get("content") or {}).get("parts") or []
+                for part in parts:
+                    if not isinstance(part, dict):
+                        continue
+                    inline = part.get("inlineData") or part.get("inline_data")
+                    if not isinstance(inline, dict):
+                        continue
+                    b64_data = str(inline.get("data") or "")
+                    if not b64_data:
+                        continue
+                    mime = str(inline.get("mimeType") or inline.get("mime_type") or "image/png").strip() or "image/png"
+                    try:
+                        raw = base64.b64decode(b64_data)
+                        if raw:
+                            return raw, mime
+                    except Exception:
+                        continue
+            return None, ""
+
+        def _extract_err(resp: httpx.Response) -> str:
+            try:
+                body = resp.json()
+                err = body.get("error", {})
+                if isinstance(err, dict):
+                    return str(err.get("message") or err.get("status") or "")[:220]
+                return str(err)[:220]
+            except Exception:
+                return (resp.text or "")[:180]
+
+        errors: list[str] = []
+
+        try:
+            if provider == "vertex":
+                proj_override, loc_raw = (base_url.split("|", 1) + ["global"])[:2]
+                access_token, eff_project, _ = mint_vertex_access_token(api_key, proj_override)
+                loc, host = _vertex_host(loc_raw)
+                # Imagen models are most widely available on us-central1 if user picked 'global'
+                candidate_locs = [(loc, host)]
+                if loc == "global":
+                    candidate_locs.append(("us-central1", "us-central1-aiplatform.googleapis.com"))
+                headers = {
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                    "x-goog-user-project": eff_project,
+                }
+                imagen_payload = {
+                    "instances": [{"prompt": clean_prompt}],
+                    "parameters": {
+                        "sampleCount": 1,
+                        "aspectRatio": ratio,
+                        "personGeneration": "allow_adult",
+                        "safetySetting": "block_medium_and_above",
+                    },
+                }
+
+                with httpx.Client(timeout=httpx.Timeout(65.0, connect=15.0, write=15.0, pool=15.0)) as client:
+                    # 1. Try Imagen 3.0 & Fast
+                    for img_model in ("imagen-3.0-generate-002", "imagen-3.0-fast-generate-001"):
+                        for c_loc, c_host in candidate_locs:
+                            url = (
+                                f"https://{c_host}/v1/projects/{eff_project}/locations/{c_loc}"
+                                f"/publishers/google/models/{img_model}:predict"
+                            )
+                            resp = client.post(url, headers=headers, json=imagen_payload)
+                            if resp.status_code == 200:
+                                img_bytes, mime = _parse_imagen_response(resp.json())
+                                if img_bytes:
+                                    dt = time.perf_counter() - t0
+                                    meta.update({"model": img_model, "location": c_loc, "elapsed_s": round(dt, 2), "bytes": len(img_bytes)})
+                                    print(f"[DECK IMG OK] vertex:{img_model} {dt:.1f}s bytes={len(img_bytes)} mime={mime}", flush=True)
+                                    return img_bytes, mime, meta
+                            errors.append(f"{img_model}@{c_loc} HTTP {resp.status_code}: {_extract_err(resp)}")
+                            if resp.status_code in (401, 403):
+                                break
+
+                    # 2. Fallback to Gemini 2.5 Flash Image on Vertex AI
+                    gem_payload = {
+                        "contents": [{"role": "user", "parts": [{"text": clean_prompt}]}],
+                        "generationConfig": {"responseModalities": ["IMAGE"]},
+                    }
+                    for api_ver in ("v1beta1", "v1"):
+                        for c_loc, c_host in candidate_locs:
+                            url = (
+                                f"https://{c_host}/{api_ver}/projects/{eff_project}/locations/{c_loc}"
+                                f"/publishers/google/models/gemini-2.5-flash-image:generateContent"
+                            )
+                            resp = client.post(url, headers=headers, json=gem_payload)
+                            if resp.status_code == 200:
+                                img_bytes, mime = _parse_gemini_inline_image(resp.json())
+                                if img_bytes:
+                                    dt = time.perf_counter() - t0
+                                    meta.update({"model": "gemini-2.5-flash-image", "location": c_loc, "elapsed_s": round(dt, 2), "bytes": len(img_bytes)})
+                                    print(f"[DECK IMG OK] vertex:gemini-2.5-flash-image {dt:.1f}s bytes={len(img_bytes)} mime={mime}", flush=True)
+                                    return img_bytes, mime, meta
+                            errors.append(f"gemini-2.5-flash-image@{c_loc}/{api_ver} HTTP {resp.status_code}: {_extract_err(resp)}")
+
+            elif provider == "gemini":
+                headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+                with httpx.Client(timeout=httpx.Timeout(65.0, connect=15.0, write=15.0, pool=15.0)) as client:
+                    # 1. Try Gemini 2.5 Flash Image (responseModalities: ["IMAGE"])
+                    gem_url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent"
+                    gem_payload = {
+                        "contents": [{"role": "user", "parts": [{"text": clean_prompt}]}],
+                        "generationConfig": {"responseModalities": ["IMAGE"]},
+                    }
+                    resp = client.post(gem_url, headers=headers, json=gem_payload)
+                    if resp.status_code == 200:
+                        img_bytes, mime = _parse_gemini_inline_image(resp.json())
+                        if img_bytes:
+                            dt = time.perf_counter() - t0
+                            meta.update({"model": "gemini-2.5-flash-image", "elapsed_s": round(dt, 2), "bytes": len(img_bytes)})
+                            print(f"[DECK IMG OK] gemini:gemini-2.5-flash-image {dt:.1f}s bytes={len(img_bytes)} mime={mime}", flush=True)
+                            return img_bytes, mime, meta
+                    errors.append(f"gemini-2.5-flash-image HTTP {resp.status_code}: {_extract_err(resp)}")
+
+                    # 2. Fallback to Imagen 3.0 predict endpoint on AI Studio
+                    imagen_url = "https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict"
+                    imagen_payload = {
+                        "instances": [{"prompt": clean_prompt}],
+                        "parameters": {"sampleCount": 1, "aspectRatio": ratio},
+                    }
+                    resp2 = client.post(imagen_url, headers=headers, json=imagen_payload)
+                    if resp2.status_code == 200:
+                        img_bytes, mime = _parse_imagen_response(resp2.json())
+                        if img_bytes:
+                            dt = time.perf_counter() - t0
+                            meta.update({"model": "imagen-3.0-generate-002", "elapsed_s": round(dt, 2), "bytes": len(img_bytes)})
+                            print(f"[DECK IMG OK] gemini:imagen-3.0-generate-002 {dt:.1f}s bytes={len(img_bytes)} mime={mime}", flush=True)
+                            return img_bytes, mime, meta
+                    errors.append(f"imagen-3.0-generate-002 HTTP {resp2.status_code}: {_extract_err(resp2)}")
+
+            else:
+                # OpenAI-compatible /images/generations
+                base = (base_url or "https://api.openai.com/v1").strip().rstrip("/")
+                safe, reason = _is_safe_public_url(base)
+                if not safe:
+                    msg = f"Blocked image Base URL ({reason})."
+                    meta["error"] = msg
+                    print(f"[DECK IMG ERROR] {provider}: {msg}", flush=True)
+                    return None, "", meta
+
+                url = f"{base}/images/generations"
+                headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+                size_map_gpt = {"16:9": "1536x1024", "3:2": "1536x1024", "4:3": "1536x1024", "1:1": "1024x1024", "9:16": "1024x1536", "2:3": "1024x1536", "3:4": "1024x1536"}
+                size_map_dalle = {"16:9": "1792x1024", "3:2": "1792x1024", "4:3": "1792x1024", "1:1": "1024x1024", "9:16": "1024x1792", "2:3": "1024x1792", "3:4": "1024x1792"}
+
+                with httpx.Client(timeout=httpx.Timeout(75.0, connect=15.0, write=15.0, pool=15.0)) as client:
+                    for img_model, size_str, include_resp_fmt in (
+                        ("gpt-image-1", size_map_gpt.get(ratio, "1536x1024"), False),
+                        ("gpt-image-1", size_map_gpt.get(ratio, "1536x1024"), True),
+                        ("dall-e-3", size_map_dalle.get(ratio, "1792x1024"), True),
+                    ):
+                        payload: dict[str, Any] = {
+                            "model": img_model,
+                            "prompt": clean_prompt,
+                            "n": 1,
+                            "size": size_str,
+                        }
+                        if include_resp_fmt:
+                            payload["response_format"] = "b64_json"
+                        resp = client.post(url, headers=headers, json=payload)
+                        if resp.status_code == 200:
+                            items = resp.json().get("data") or []
+                            if items and isinstance(items[0], dict):
+                                b64_data = str(items[0].get("b64_json") or "")
+                                if b64_data:
+                                    raw = base64.b64decode(b64_data)
+                                    if raw:
+                                        dt = time.perf_counter() - t0
+                                        meta.update({"model": img_model, "size": size_str, "elapsed_s": round(dt, 2), "bytes": len(raw)})
+                                        print(f"[DECK IMG OK] {provider}:{img_model} {dt:.1f}s bytes={len(raw)}", flush=True)
+                                        return raw, "image/png", meta
+                        errors.append(f"{img_model} HTTP {resp.status_code}: {_extract_err(resp)}")
+                        if resp.status_code in (401, 403):
+                            break
+
+        except Exception as exc:
+            err_msg = f"{exc.__class__.__name__}: {str(exc)[:180]}"
+            errors.append(err_msg)
+
+        meta["error"] = " | ".join(errors[:3]) if errors else "Image generation did not return image bytes."
+        print(f"[DECK IMG ERROR] provider={provider} err={meta['error']}", flush=True)
+        return None, "", meta

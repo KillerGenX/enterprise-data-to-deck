@@ -2,10 +2,13 @@ import type {
   CurrencyCode,
   DeckPortfolioMetrics,
   DeckProjectRecord,
+  DeckRecipe,
   DeckSlide,
   DensityMode,
   ExecutionMode,
+  HandoffSourceItem,
   LockedDeckBrief,
+  MasterTemplateProfile,
   OutlineSlideItem,
   OutputLanguage,
   SellerCompanyProfile,
@@ -13,6 +16,8 @@ import type {
   SuiteSyncData,
   ThemeId,
   VaultSummary,
+  VisualAssetItem,
+  VisualStyleType,
 } from "./types";
 
 const API_BASE = (process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
@@ -159,6 +164,9 @@ export const api = {
       auto_skip_discussion?: boolean;
       defer_briefing?: boolean;
       files?: File[];
+      story_strategy?: string;
+      customer_name?: string;
+      recipe_id?: string;
     },
     token?: string | null,
   ) => {
@@ -172,11 +180,14 @@ export const api = {
     fd.append("currency", payload.currency);
     fd.append("density", payload.density);
     fd.append("theme_id", payload.theme_id);
-    fd.append("brand_color", payload.brand_color || "#10B981");
+    fd.append("brand_color", payload.brand_color || "#059669");
     fd.append("execution_mode", payload.execution_mode);
     fd.append("auto_skip_discussion", String(Boolean(payload.auto_skip_discussion)));
     fd.append("defer_briefing", String(Boolean(payload.defer_briefing)));
     (payload.files || []).forEach((f) => fd.append("files", f));
+    if (payload.story_strategy) fd.append("story_strategy", payload.story_strategy);
+    if (payload.customer_name) fd.append("customer_name", payload.customer_name);
+    if (payload.recipe_id) fd.append("recipe_id", payload.recipe_id);
     return req<DeckProjectRecord>("/api/v1/decks/intake", { method: "POST", body: fd }, token);
   },
 
@@ -187,15 +198,11 @@ export const api = {
       token,
     ),
 
-  addDeckSources: (
-    deckId: string,
-    payload: { note?: string; url?: string; files?: File[] },
-    token?: string | null,
-  ) => {
+  addDeckSources: (deckId: string, files: File[], note?: string, url?: string, token?: string | null) => {
     const fd = new FormData();
-    fd.append("note", payload.note || "");
-    fd.append("url", payload.url || "");
-    (payload.files || []).forEach((f) => fd.append("files", f));
+    files.forEach((f) => fd.append("files", f));
+    if (note) fd.append("note", note);
+    if (url) fd.append("url", url);
     return req<DeckProjectRecord>(`/api/v1/decks/${deckId}/sources`, { method: "POST", body: fd }, token);
   },
 
@@ -455,6 +462,8 @@ export const api = {
       vertex_project_id?: string;
       vertex_location?: string;
       vertex_model?: string;
+      routing_mode?: string;
+      fast_model?: string;
     },
     token?: string | null,
   ) => req<VaultSummary>("/api/v1/vault", { method: "POST", body: JSON.stringify(payload) }, token),
@@ -477,4 +486,131 @@ export const api = {
     ),
 
   clearVault: (token?: string | null) => req<{ cleared: boolean }>("/api/v1/vault", { method: "DELETE" }, token),
+
+  exportDeckUrl: (deckId: string, format: "pptx" | "html" | "pdf", mode: "client" | "internal" = "client") =>
+    `/api/v1/decks/${deckId}/export/${format}?mode=${mode}`,
+  pinMemory: (memoryId: string, pinned: boolean, token?: string | null) =>
+    req<{ pinned: boolean; memory_id: string }>(`/api/v1/memory/${memoryId}/pin`, { method: "PUT", body: JSON.stringify({ pinned }) }, token),
+  createManualSop: (payload: { summary: string; category?: string; pinned?: boolean }, token?: string | null) =>
+    req<{ memory: unknown }>(`/api/v1/memory`, { method: "POST", body: JSON.stringify(payload) }, token),
+  askCompanyKb: (payload: { question: string; category?: string; execution_mode?: ExecutionMode }, token?: string | null) =>
+    req<{ question?: string; answer: string; citations?: Array<{ filename: string; page_number?: number; content?: string; category?: string; score?: number }>; sources?: string[] }>(`/api/v1/company/kb/qa`, { method: "POST", body: JSON.stringify(payload) }, token),
+  uploadCompanyTemplate: (file: File, token?: string | null) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return req<{ uploaded: boolean; template_filename?: string; filename?: string }>(`/api/v1/company/template`, { method: "POST", body: fd }, token);
+  },
+  uploadKbDocument: (file: File, category?: string, token?: string | null) => {
+    const fd = new FormData();
+    fd.append("files", file);
+    if (category) fd.append("category", category);
+    return req<{ added: unknown[]; kb_count: number }>(`/api/v1/company/documents`, { method: "POST", body: fd }, token);
+  },
+  addSlide: (deckId: string, payload: { layout: string; action_title: string; insert_after?: number; slide?: DeckSlide }, token?: string | null) =>
+    req<DeckProjectRecord>(`/api/v1/decks/${deckId}/slides/add`, { method: "POST", body: JSON.stringify(payload) }, token),
+  reorderSlides: (deckId: string, slideNumbers: number[], token?: string | null) =>
+    req<DeckProjectRecord>(`/api/v1/decks/${deckId}/slides/reorder`, { method: "POST", body: JSON.stringify({ slide_numbers: slideNumbers }) }, token),
+  uploadCompanyDocsWithCategory: (files: File[], category = "general", token?: string | null) => {
+    const fd = new FormData();
+    files.forEach((f) => fd.append("files", f));
+    fd.append("category", category);
+    return req<{ added: unknown[]; kb_count: number }>("/api/v1/company/documents", { method: "POST", body: fd }, token);
+  },
+
+  // =========================================================================
+  // DECKARCHITECT V3.0 — RECIPES, VISUAL ASSETS, DATA REFRESH & SUITE HANDOFF
+  // =========================================================================
+  listRecipes: (token?: string | null) =>
+    req<{ recipes: DeckRecipe[] }>("/api/v1/recipes", {}, token),
+
+  cloneRecipeFromPptx: (file: File, customName = "", token?: string | null) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (customName.trim()) fd.append("custom_name", customName.trim());
+    return req<{ recipe: DeckRecipe; profile?: MasterTemplateProfile }>(
+      "/api/v1/recipes/clone-pptx",
+      { method: "POST", body: fd },
+      token,
+    );
+  },
+
+  deleteRecipe: (recipeId: string, token?: string | null) =>
+    req<{ deleted: boolean }>(
+      `/api/v1/recipes/${encodeURIComponent(recipeId)}`,
+      { method: "DELETE" },
+      token,
+    ),
+
+  listAssets: (opts?: { category?: string; include_builtin?: boolean }, token?: string | null) => {
+    const params = new URLSearchParams();
+    if (opts?.category) params.set("category", opts.category);
+    if (opts?.include_builtin !== undefined) params.set("include_builtin", String(opts.include_builtin));
+    const qs = params.toString();
+    return req<{ assets: VisualAssetItem[] }>(`/api/v1/assets${qs ? `?${qs}` : ""}`, {}, token);
+  },
+
+  uploadVisualAsset: (
+    file: File,
+    title = "",
+    category = "Executive Strategy & Boardroom",
+    token?: string | null,
+  ) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (title.trim()) fd.append("title", title.trim());
+    if (category.trim()) fd.append("category", category.trim());
+    return req<{ asset: VisualAssetItem }>("/api/v1/assets/upload", { method: "POST", body: fd }, token);
+  },
+
+  deleteVisualAsset: (assetId: string, token?: string | null) =>
+    req<{ deleted: boolean }>(
+      `/api/v1/assets/${encodeURIComponent(assetId)}`,
+      { method: "DELETE" },
+      token,
+    ),
+
+  generateSlideVisual: (
+    deckId: string,
+    slideNumber: number,
+    payload: {
+      prompt?: string;
+      style?: VisualStyleType;
+      execution_mode?: ExecutionMode;
+      use_ai_if_available?: boolean;
+    },
+    token?: string | null,
+  ) =>
+    req<{ deck: DeckProjectRecord; slide?: DeckSlide; image_data_url?: string; provider_used?: string }>(
+      `/api/v1/decks/${deckId}/slides/${slideNumber}/generate-visual`,
+      { method: "POST", body: JSON.stringify(payload) },
+      token,
+    ),
+
+  refreshDeckData: (deckId: string, files: File[], token?: string | null) => {
+    const fd = new FormData();
+    files.forEach((f) => fd.append("files", f));
+    return req<DeckProjectRecord>(`/api/v1/decks/${deckId}/refresh-data`, { method: "POST", body: fd }, token);
+  },
+
+  listHandoffSources: (token?: string | null) =>
+    req<{ sources: HandoffSourceItem[] }>("/api/v1/handoff/sources", {}, token),
+
+  importHandoffDeck: (
+    payload: {
+      source_app: "rfp_architect" | "account_pilot";
+      record_id: string;
+      recipe_id?: string;
+      theme_id?: ThemeId;
+      execution_mode?: ExecutionMode;
+    },
+    token?: string | null,
+  ) =>
+    req<DeckProjectRecord>(
+      "/api/v1/handoff/import",
+      { method: "POST", body: JSON.stringify(payload) },
+      token,
+    ),
+
+  inspectCompanyTemplate: (token?: string | null) =>
+    req<{ profile: MasterTemplateProfile | null }>("/api/v1/company/template/inspect", {}, token),
 };

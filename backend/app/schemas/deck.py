@@ -11,7 +11,18 @@ OutputLanguage = Literal["id", "en"]
 ExecutionMode = Literal["free_python", "live_byok"]
 DeckStatus = Literal["INTAKE", "DISCUSSING", "OUTLINED", "READY"]
 DensityMode = Literal["visual_crisp", "balanced", "executive_detail"]
-ThemeId = Literal["navy-emerald", "clean-slate", "editorial-ivory", "corporate-dark", "custom"]
+ThemeId = Literal[
+    "navy-emerald",
+    "clean-slate",
+    "editorial-ivory",
+    "corporate-dark",
+    "custom",
+    "obsidian-gold",
+    "midnight-cobalt",
+    "forest-editorial",
+    "terracotta-warm",
+    "nordic-mono",
+]
 SlideLayoutType = Literal[
     "cover",
     "kpi_grid",
@@ -21,8 +32,49 @@ SlideLayoutType = Literal[
     "timeline_roadmap",
     "process_architecture",
     "executive_takeaways",
+    "process_chevron",
+    "architecture_diagram",
+    "matrix_2x2",
+    "commercial_pricing",
+    "section_divider",
+    "hero_visual_split",
+    "pricing_tiers",
+    "case_study_spotlight",
+    "agenda_navigator",
 ]
-ChartType = Literal["bar", "horizontal_bar", "line", "area", "donut", "none"]
+VisualStyleType = Literal[
+    "cinematic_photo",
+    "editorial_3d",
+    "architectural_blueprint",
+    "abstract_silk",
+    "flat_vector",
+]
+ChartType = Literal[
+    "bar",
+    "horizontal_bar",
+    "stacked_bar",
+    "combo",
+    "waterfall",
+    "line",
+    "area",
+    "donut",
+    "none",
+]
+StoryStrategy = Literal[
+    "auto",
+    "customer_pitch",
+    "board_review",
+    "qbr_success",
+    "technical_proposal",
+]
+VerificationBadge = Literal[
+    "sql_verified",
+    "doc_grounded",
+    "catalog_grounded",
+    "ai_synthesis",
+]
+ExportMode = Literal["client", "internal"]
+ModelRoutingMode = Literal["single", "smart_multi"]
 ProductTreatment = Literal["Connectivity", "Cloud & DC", "ICT Service", "License Software", "Hardware / CPE"]
 
 
@@ -47,6 +99,10 @@ class SellerCompanyProfile(BaseModel):
     key_differentiators: list[str] = Field(default_factory=list)
     certifications_sla: str = Field(default="", max_length=300)
     presenter_team: str = Field(default="Tim Enterprise Solution", max_length=120)
+    brand_color: str = Field(default="#059669", max_length=32)
+    brand_logo_data_url: str = ""
+    corporate_template_filename: str = ""
+    proof_points: list[str] = Field(default_factory=list)
     updated_at: str = ""
 
 
@@ -78,12 +134,31 @@ class CatalogExtractTextRequest(BaseModel):
 
 class KbSearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=300)
+    category: str = ""
     top_k: int = Field(default=6, ge=1, le=20)
+
+
+class KbQaRequest(BaseModel):
+    question: str = Field(..., min_length=3, max_length=600)
+    category: str = ""
+    execution_mode: ExecutionMode = "free_python"
+
+
+class MemoryPinRequest(BaseModel):
+    pinned: bool
+
+
+class ManualSopCreateRequest(BaseModel):
+    summary: str = Field(..., min_length=4, max_length=500)
+    category: str = Field(default="deck_rule", max_length=64)
+    pinned: bool = True
 
 
 class ByokVaultSaveRequest(BaseModel):
     default_provider: Literal["gemini", "vertex", "openai"] = "gemini"
     embedding_mode: Literal["local_free", "byok_api"] = "local_free"
+    routing_mode: ModelRoutingMode = "smart_multi"
+    fast_model: str | None = None
     gemini_api_key: str | None = None
     openai_api_key: str | None = None
     openai_base_url: str | None = None
@@ -110,7 +185,7 @@ class VaultModelScanRequest(BaseModel):
 class DeckSourceItem(BaseModel):
     source_id: str
     filename: str
-    source_type: Literal["excel", "csv", "json", "pdf", "docx", "pptx", "url", "text"] = "text"
+    source_type: Literal["excel", "csv", "json", "pdf", "docx", "pptx", "image", "eml", "url", "text"] = "text"
     row_count: int = 0
     page_count: int = 1
     char_count: int = 0
@@ -139,6 +214,8 @@ class DuckDbTableSummary(BaseModel):
     preview_rows: list[dict[str, Any]] = Field(default_factory=list)
     auto_kpis: list[dict[str, str]] = Field(default_factory=list)
     suggested_questions: list[str] = Field(default_factory=list)
+    analytics_insights: dict[str, Any] = Field(default_factory=dict)
+    data_warnings: list[str] = Field(default_factory=list)
 
 
 # ==============================================================================
@@ -163,9 +240,14 @@ class LockedDeckBrief(BaseModel):
     output_language: OutputLanguage = "id"
     currency: CurrencyCode = "IDR"
     theme_id: ThemeId = "navy-emerald"
-    brand_color: str = "#10B981"
+    brand_color: str = "#059669"
     brand_name: str = ""
     brand_logo_data_url: str = ""
+    story_strategy: StoryStrategy = "customer_pitch"
+    customer_name: str = ""
+    customer_industry: str = ""
+    call_to_action: str = ""
+    recipe_id: str = ""
     confirmed: bool = False
 
 
@@ -189,6 +271,11 @@ class BriefUpdateRequest(BaseModel):
     brand_color: str | None = None
     brand_name: str | None = None
     brand_logo_data_url: str | None = None
+    story_strategy: StoryStrategy | None = None
+    customer_name: str | None = None
+    customer_industry: str | None = None
+    call_to_action: str | None = None
+    recipe_id: str | None = None
     confirmed: bool | None = None
 
 
@@ -262,6 +349,107 @@ class DeckSlide(BaseModel):
     speaker_notes: str = ""
     data_verified: bool = True
     source_note: str = ""
+    takeaway_callout: str = ""
+    series_names: list[str] = Field(default_factory=list)
+    chart_number_format: str = ""
+    highlight_label: str = ""
+    mermaid_diagram: str = ""
+    process_steps: list[dict[str, str]] = Field(default_factory=list)
+    matrix_quadrants: list[dict[str, Any]] = Field(default_factory=list)
+    decision_items: list[dict[str, str]] = Field(default_factory=list)
+    sql_provenance: str = ""
+    verification_badge: VerificationBadge = "ai_synthesis"
+    hero_image_data_url: str = ""
+    hero_image_prompt: str = ""
+    hero_image_style: str = "cinematic_photo"
+    visual_caption: str = ""
+    pricing_tiers: list[dict[str, Any]] = Field(default_factory=list)
+    case_study: dict[str, Any] = Field(default_factory=dict)
+    agenda_items: list[dict[str, str]] = Field(default_factory=list)
+    icon_name: str = ""
+
+
+class RecipeSlideSlot(BaseModel):
+    slide_number: int
+    layout: SlideLayoutType = "chart_insight"
+    role_title: str
+    guidance: str = ""
+    default_chart: ChartType = "none"
+    needs_visual: bool = False
+
+
+class DeckRecipe(BaseModel):
+    recipe_id: str
+    name: str
+    category: str = "Customer Pitch"
+    description: str = ""
+    story_strategy: StoryStrategy = "customer_pitch"
+    recommended_theme: ThemeId = "navy-emerald"
+    slide_count: int = 8
+    is_builtin: bool = True
+    clarification_questions: list[str] = Field(default_factory=list)
+    slots: list[RecipeSlideSlot] = Field(default_factory=list)
+    created_at: str = ""
+
+
+class VisualAssetItem(BaseModel):
+    asset_id: str
+    title: str
+    category: str = "Executive Strategy & Boardroom"
+    style: str = "cinematic_photo"
+    tags: list[str] = Field(default_factory=list)
+    data_url: str = ""
+    is_builtin: bool = True
+    created_at: str = ""
+
+
+class GenerateVisualRequest(BaseModel):
+    prompt: str = ""
+    style: VisualStyleType = "cinematic_photo"
+    execution_mode: ExecutionMode = "free_python"
+    use_ai_if_available: bool = True
+
+
+class MasterTemplateProfile(BaseModel):
+    filename: str = ""
+    font_major: str = ""
+    font_minor: str = ""
+    theme_colors: dict[str, str] = Field(default_factory=dict)
+    layout_count: int = 0
+    layout_names: list[str] = Field(default_factory=list)
+    safe_top_in: float = 0.85
+    safe_bottom_in: float = 6.95
+    aspect_ratio: str = "16:9"
+
+
+class HandoffSourceItem(BaseModel):
+    source_app: Literal["rfp_architect", "account_pilot"]
+    record_id: str
+    title: str
+    client_name: str
+    industry: str = ""
+    summary: str = ""
+    value_label: str = ""
+    updated_at: str = ""
+
+
+class HandoffImportRequest(BaseModel):
+    source_app: Literal["rfp_architect", "account_pilot"]
+    record_id: str
+    recipe_id: str = "commercial-solution-proposal"
+    theme_id: ThemeId = "navy-emerald"
+    execution_mode: ExecutionMode = "free_python"
+
+
+class SlideAddRequest(BaseModel):
+    slide: DeckSlide | None = None
+    layout: SlideLayoutType = "executive_takeaways"
+    action_title: str = "New Executive Slide"
+    insert_after: int | None = None
+
+
+class SlideReorderRequest(BaseModel):
+    slide_numbers: list[int] = Field(..., min_length=1, max_length=25)
 
 
 class SlidesSaveRequest(BaseModel):
@@ -290,6 +478,8 @@ class DeckCreateJsonRequest(BaseModel):
     currency: CurrencyCode = "IDR"
     density: DensityMode = "balanced"
     theme_id: ThemeId = "navy-emerald"
+    story_strategy: StoryStrategy = "customer_pitch"
+    customer_name: str = ""
     execution_mode: ExecutionMode = "free_python"
 
 

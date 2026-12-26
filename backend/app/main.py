@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 
@@ -34,27 +34,43 @@ from app.schemas.deck import (
     CatalogExtractTextRequest,
     CompanyAutoResearchRequest,
     DeckProjectRecord,
+    DeckRecipe,
+    DeckSlide,
+    DeckSourceItem,
     DiscussionMessage,
     DiscussionReplyRequest,
     ExecutionMode,
+    ExportMode,
     GenerateStageRequest,
+    GenerateVisualRequest,
+    HandoffImportRequest,
+    KbQaRequest,
     KbSearchRequest,
     LockedDeckBrief,
+    ManualSopCreateRequest,
+    MemoryPinRequest,
     OutlineSaveRequest,
     OutlineSlideItem,
     PinSqlSlideRequest,
     SellerCatalogItemCreate,
     SellerCompanyProfile,
+    SlideAddRequest,
     SlideRefineRequest,
+    SlideReorderRequest,
     SlidesSaveRequest,
     SqlExploreRequest,
     VaultModelScanRequest,
+)
+from app.services.cross_app_handoff import (
+    list_handoff_sources,
+    load_handoff_payload,
 )
 from app.services.deck_pipeline import (
     build_full_deck_pipeline,
     generate_slide_outline,
     process_discussion_turn,
     refine_single_slide,
+    refresh_deck_slides_from_duckdb,
     run_nl_to_sql_explore,
     start_initial_briefing,
 )
@@ -64,19 +80,56 @@ from app.services.deck_store import (
     get_deck,
     list_decks,
     save_deck,
+    save_duckdb_snapshot,
 )
-from app.services.duckdb_engine import profile_deck_tables
-from app.services.html_exporter import export_deck_to_html_bytes
+from app.services.duckdb_engine import export_tables_snapshot, profile_deck_tables
+from app.services.html_exporter import export_deck_to_html
+from app.services.hybrid_rag import HybridRagStore
 from app.services.memory_store import CumulativeMemoryStore
-from app.services.pdf_exporter import export_deck_to_pdf_bytes
-from app.services.pptx_exporter import export_deck_to_pptx_bytes
+from app.services.pdf_exporter import export_deck_to_pdf
+from app.services.pptx_exporter import export_deck_to_pptx
+from app.services.pptx_master_analyzer import analyze_pptx_master
+from app.services.recipe_store import (
+    clone_recipe_from_pptx,
+    delete_recipe,
+    get_recipe,
+    list_recipes,
+    save_custom_recipe,
+)
 from app.services.seller_context_store import SellerContextStore
 from app.services.universal_ingestor import ingest_universal_inputs
+from app.services.visual_asset_engine import (
+    delete_user_asset,
+    generate_or_render_slide_visual,
+    list_assets,
+    save_user_asset,
+)
 
 settings = get_settings()
 _vault_singleton = CredentialVault()
 _seller_ctx_singleton = SellerContextStore()
 _memory_store_singleton = CumulativeMemoryStore()
+_rag_store_singleton = HybridRagStore()
+
+_VALID_THEMES = {
+    "navy-emerald",
+    "clean-slate",
+    "editorial-ivory",
+    "corporate-dark",
+    "custom",
+    "obsidian-gold",
+    "midnight-cobalt",
+    "forest-editorial",
+    "terracotta-warm",
+    "nordic-mono",
+}
+_VALID_STRATEGIES = {
+    "auto",
+    "customer_pitch",
+    "board_review",
+    "qbr_success",
+    "technical_proposal",
+}
 
 
 def get_vault() -> CredentialVault:
@@ -89,6 +142,68 @@ def get_seller_ctx() -> SellerContextStore:
 
 def get_memory_store() -> CumulativeMemoryStore:
     return _memory_store_singleton
+
+
+def _build_rich_contexts(
+    record: DeckProjectRecord,
+    user: AuthenticatedUser,
+    seller_ctx: SellerContextStore,
+    query_hint: str = "",
+) -> tuple[str, str, str]:
+    """Assemble (deck_rag_ctx, product_catalog_ctx, analytics_ctx) cleanly for any pipeline stage."""
+    q = (query_hint or record.title or record.brief.goal or "").strip()
+    rag_hits = _rag_store_singleton.search_deck_chunks(record.deck_id, q, top_k=6)
+    if not rag_hits and record.raw_corpus.strip():
+        _rag_store_singleton.index_deck_documents(
+            record.deck_id,
+            user.user_id,
+            [s.model_dump() for s in record.sources],
+            record.raw_corpus,
+        )
+        rag_hits = _rag_store_singleton.search_deck_chunks(record.deck_id, q, top_k=6)
+    deck_rag_ctx = "\n".join(
+        f"- [{h.get('filename', 'doc')} p.{h.get('page_number', 1)}] {str(h.get('content', ''))[:700]}"
+        for h in rag_hits
+    )
+
+    try:
+        catalog_items, _ = seller_ctx.list_effective_rate_card(user.user_id, user.access_token)
+    except Exception:
+        catalog_items = []
+    if catalog_items:
+        cat_lines = []
+        for it in catalog_items[:25]:
+            name = it.get("name") or it.get("service_id") or "SKU"
+            otc = float(it.get("otc_idr") or 0)
+            mrc = float(it.get("mrc_idr") or 0)
+            uom = it.get("uom") or "Unit"
+            margin = it.get("margin_pct")
+            treat = it.get("treatment") or "ICT Service"
+            cat_lines.append(
+                f"- [{it.get('service_id', 'SKU')}] {name} ({treat}) | UoM: {uom} | OTC: Rp {otc:,.0f} | MRC: Rp {mrc:,.0f} | Margin: {margin}%"
+            )
+        product_catalog_ctx = "\n".join(cat_lines)
+    else:
+        product_catalog_ctx = ""
+
+    an_lines: list[str] = []
+    for tbl in (record.tables or [])[:6]:
+        ai = tbl.analytics_insights or {}
+        for item in (ai.get("pareto") or [])[:2]:
+            if isinstance(item, dict) and item.get("summary"):
+                an_lines.append(f"- [{tbl.table_name} Pareto] {item['summary']}")
+        for item in (ai.get("trends") or [])[:2]:
+            if isinstance(item, dict) and item.get("summary"):
+                an_lines.append(f"- [{tbl.table_name} Trend] {item['summary']}")
+        for item in (ai.get("anomalies") or [])[:2]:
+            if isinstance(item, dict) and item.get("summary"):
+                an_lines.append(f"- [{tbl.table_name} Anomaly] {item['summary']}")
+        for jc in (ai.get("join_candidates") or [])[:2]:
+            an_lines.append(f"- [Join Candidate] {jc}")
+        for w in (tbl.data_warnings or [])[:2]:
+            an_lines.append(f"- [{tbl.table_name} Data Notice] {w}")
+    analytics_ctx = "\n".join(an_lines)
+    return deck_rag_ctx, product_catalog_ctx, analytics_ctx
 
 
 app = FastAPI(
@@ -168,7 +283,7 @@ async def health_check(user: AuthenticatedUser = Depends(resolve_user)) -> dict[
     return {
         "status": "ok",
         "app": settings.app_name,
-        "version": settings.app_version,
+        "version": "3.0.0",
         "supabase_configured": settings.supabase_configured,
         "user": {
             "user_id": user.user_id,
@@ -264,6 +379,7 @@ async def save_company_profile(
 @app.post("/api/v1/company/documents")
 async def upload_company_documents(
     files: list[UploadFile] = File(...),
+    category: str = Form(default="general"),
     user: AuthenticatedUser = Depends(resolve_user),
     seller_ctx: SellerContextStore = Depends(get_seller_ctx),
     mem_store: CumulativeMemoryStore = Depends(get_memory_store),
@@ -271,7 +387,7 @@ async def upload_company_documents(
     added = []
     for f in files:
         raw = await f.read()
-        doc = seller_ctx.add_company_document(user.user_id, f.filename or "company_doc.pdf", raw, user.access_token)
+        doc = seller_ctx.add_company_document(user.user_id, f.filename or "company_doc.pdf", raw, user.access_token, category=category)
         added.append(doc)
         mem_store.record_memory(
             user.user_id,
@@ -426,6 +542,8 @@ async def save_vault(
             access_token=user.access_token,
             default_provider=req.default_provider,
             embedding_mode=req.embedding_mode,
+            routing_mode=req.routing_mode,
+            fast_model=req.fast_model,
             gemini_api_key=req.gemini_api_key,
             openai_api_key=req.openai_api_key,
             openai_base_url=req.openai_base_url,
@@ -507,13 +625,16 @@ async def intake_new_deck(
     prompt: str = Form(default=""),
     url: str = Form(default=""),
     audience: str = Form(default="Executive / BoD"),
-    slide_count: int = Form(default=8),
+    slide_count: int = Form(default=0),
     output_language: str = Form(default="id"),
     currency: str = Form(default="IDR"),
     density: str = Form(default="balanced"),
-    theme_id: str = Form(default="navy-emerald"),
-    brand_color: str = Form(default="#10B981"),
+    theme_id: str = Form(default=""),
+    brand_color: str = Form(default=""),
     execution_mode: str = Form(default="free_python"),
+    story_strategy: str = Form(default="auto"),
+    customer_name: str = Form(default=""),
+    recipe_id: str = Form(default=""),
     auto_skip_discussion: bool = Form(default=False),
     defer_briefing: bool = Form(default=False),
     files: list[UploadFile] = File(default=[]),
@@ -523,12 +644,16 @@ async def intake_new_deck(
     mem_store: CumulativeMemoryStore = Depends(get_memory_store),
 ) -> dict[str, Any]:
     """Stage 1 Universal Intake (<0.5s when defer_briefing=True) + optional immediate Stage 2 AI Briefing."""
+
     file_tuples: list[tuple[str, bytes]] = []
     for f in files or []:
         if f.filename:
             raw = await f.read()
+            if len(raw) > 30 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail=f"File {f.filename} terlalu besar (Maks 30MB).")
             if raw:
                 file_tuples.append((f.filename, raw))
+
 
     if not (prompt.strip() or url.strip() or file_tuples):
         raise HTTPException(
@@ -549,6 +674,7 @@ async def intake_new_deck(
         prompt,
         url,
         file_tuples,
+        user_creds=user_creds if eff_mode == "live_byok" else None,
     )
 
     inferred_title = title.strip()
@@ -560,6 +686,7 @@ async def intake_new_deck(
         else:
             inferred_title = "Executive Presentation"
 
+
     seller_profile, _ = seller_ctx.get_profile_with_status(user.user_id, user.access_token)
     db_memory_ctx, mem_sources = mem_store.build_unified_db_context(
         user_id=user.user_id,
@@ -568,17 +695,48 @@ async def intake_new_deck(
         access_token=user.access_token,
     )
 
+    eff_brand_color = brand_color if re.match(r"^#[0-9a-fA-F]{6}$", brand_color or "") else (seller_profile.brand_color or "#059669")
+    eff_brand_logo = seller_profile.brand_logo_data_url or ""
+    clean_recipe_id = recipe_id.strip()
+    active_recipe = get_recipe(user.user_id, clean_recipe_id) if clean_recipe_id else None
+
+    eff_slide_count = (
+        max(4, min(16, int(slide_count)))
+        if int(slide_count or 0) > 0
+        else (max(4, min(16, int(active_recipe.slide_count))) if active_recipe else 8)
+    )
+    raw_theme = (theme_id or "").strip()
+    if raw_theme in _VALID_THEMES:
+        eff_theme_id = raw_theme
+    elif active_recipe and active_recipe.recommended_theme in _VALID_THEMES:
+        eff_theme_id = active_recipe.recommended_theme
+    else:
+        eff_theme_id = "navy-emerald"
+
+    raw_strategy = (story_strategy or "auto").strip()
+    if raw_strategy != "auto" and raw_strategy in _VALID_STRATEGIES:
+        eff_story_strategy = raw_strategy
+    elif active_recipe and active_recipe.story_strategy in _VALID_STRATEGIES:
+        eff_story_strategy = active_recipe.story_strategy
+    else:
+        eff_story_strategy = "auto"
+
     brief = LockedDeckBrief(
         audience=audience.strip() or "Executive / BoD",
-        slide_count=max(4, min(16, int(slide_count or 8))),
+        slide_count=eff_slide_count,
         output_language="en" if output_language == "en" else "id",
         currency="USD" if currency == "USD" else "IDR",
-        density=density if density in ("visual_crisp", "balanced", "executive_detail") else "balanced",  # type: ignore[arg-type]
-        theme_id=theme_id if theme_id in ("navy-emerald", "clean-slate", "editorial-ivory", "corporate-dark", "custom") else "navy-emerald",  # type: ignore[arg-type]
-        brand_color=brand_color if re.match(r"^#[0-9a-fA-F]{6}$", brand_color or "") else "#10B981",
+        density=density if density in ("visual_crisp", "balanced", "executive_detail") else "balanced",
+        theme_id=eff_theme_id,
+        brand_color=eff_brand_color,
+        brand_logo_data_url=eff_brand_logo,
         brand_name=seller_profile.company_name or "",
+        story_strategy=eff_story_strategy,
+        customer_name=customer_name.strip(),
+        recipe_id=active_recipe.recipe_id if active_recipe else clean_recipe_id,
         confirmed=bool(auto_skip_discussion),
     )
+
 
     record = DeckProjectRecord(
         deck_id=deck_id,
@@ -595,11 +753,23 @@ async def intake_new_deck(
         updated_at=_now_iso(),
     )
 
+    # Index full documents into per-deck Hybrid FTS5 store & persist DuckDB snapshot
+    _rag_store_singleton.index_deck_documents(
+        deck_id,
+        user.user_id,
+        [s.model_dump() for s in sources],
+        corpus,
+    )
+    if tables:
+        save_duckdb_snapshot(deck_id, export_tables_snapshot(deck_id, max_rows_per_table=2000))
+
     # Instant Wizard mode (`defer_briefing=True`): return parsed DuckDB tables & sources immediately (<0.5s)
     # so the UI advances straight to Wizard Step 2 and runs `/briefing` with a live elapsed timer!
     if defer_briefing and not auto_skip_discussion:
         save_deck(record, user.access_token)
         return record.model_dump(mode="json")
+
+    deck_rag_ctx, product_catalog_ctx, analytics_ctx = _build_rich_contexts(record, user, seller_ctx, prompt or inferred_title)
 
     # Always run Stage 2 Initial Briefing so AI analyzes the data immediately
     first_msg, updated_brief, provider_used, warning = await asyncio.to_thread(
@@ -610,6 +780,10 @@ async def intake_new_deck(
         execution_mode=eff_mode,
         user_creds=user_creds,
         strict_live=strict_live,
+        deck_rag_ctx=deck_rag_ctx,
+        product_catalog_ctx=product_catalog_ctx,
+        analytics_ctx=analytics_ctx,
+        recipe=active_recipe,
     )
     record.discussion = [first_msg]
     record.brief = updated_brief
@@ -618,8 +792,7 @@ async def intake_new_deck(
 
     if auto_skip_discussion:
         record.brief.confirmed = True
-        kb_hits = seller_ctx.search_kb_chunks(user.user_id, record.title, access_token=user.access_token, top_k=5)
-        seller_docs_ctx = "\n".join(f"- [{h['filename']}] {h['text']}" for h in kb_hits)
+        seller_docs_ctx = seller_ctx.get_company_docs_prompt_context(user.user_id, record.title, access_token=user.access_token, top_k=5)
         outline, prov2, warn2 = await asyncio.to_thread(
             generate_slide_outline,
             record,
@@ -629,6 +802,10 @@ async def intake_new_deck(
             execution_mode=eff_mode,
             user_creds=user_creds,
             strict_live=strict_live,
+            deck_rag_ctx=deck_rag_ctx,
+            product_catalog_ctx=product_catalog_ctx,
+            analytics_ctx=analytics_ctx,
+            recipe=active_recipe,
         )
         record.outline = outline
         record.status = "OUTLINED"
@@ -637,6 +814,8 @@ async def intake_new_deck(
             record.llm_warning = warn2
 
     save_deck(record, user.access_token)
+    if record.tables:
+        save_duckdb_snapshot(deck_id, export_tables_snapshot(deck_id, max_rows_per_table=2000))
     return record.model_dump(mode="json")
 
 
@@ -660,6 +839,8 @@ async def run_deck_initial_briefing(
         client_label=record.title,
         access_token=user.access_token,
     )
+    deck_rag_ctx, product_catalog_ctx, analytics_ctx = _build_rich_contexts(record, user, seller_ctx, record.title)
+    active_recipe = get_recipe(user.user_id, record.brief.recipe_id) if record.brief.recipe_id else None
 
     first_msg, updated_brief, provider_used, warning = await asyncio.to_thread(
         start_initial_briefing,
@@ -669,6 +850,10 @@ async def run_deck_initial_briefing(
         execution_mode=eff_mode,
         user_creds=user_creds,
         strict_live=strict_live,
+        deck_rag_ctx=deck_rag_ctx,
+        product_catalog_ctx=product_catalog_ctx,
+        analytics_ctx=analytics_ctx,
+        recipe=active_recipe,
     )
     record.discussion = [first_msg]
     record.brief = updated_brief
@@ -676,6 +861,8 @@ async def run_deck_initial_briefing(
     record.llm_provider_used = provider_used
     record.llm_warning = warning
     save_deck(record, user.access_token)
+    if record.tables:
+        save_duckdb_snapshot(deck_id, export_tables_snapshot(deck_id, max_rows_per_table=2000))
     return record.model_dump(mode="json")
 
 
@@ -711,6 +898,8 @@ async def add_deck_sources(
     for f in files or []:
         if f.filename:
             raw = await f.read()
+            if len(raw) > 30 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail=f"File {f.filename} terlalu besar (Maks 30MB).")
             if raw:
                 file_tuples.append((f.filename, raw))
 
@@ -725,9 +914,17 @@ async def add_deck_sources(
         file_tuples,
     )
     record.sources.extend(new_sources)
-    record.raw_corpus = (record.raw_corpus + "\n\n" + new_corpus).strip()[:60000]
+    record.raw_corpus = (record.raw_corpus + "\n\n" + new_corpus).strip()[:120000]
     record.tables = live_tables
     record.pii_redacted_count += pii_cnt
+    _rag_store_singleton.index_deck_documents(
+        deck_id,
+        user.user_id,
+        [s.model_dump() for s in record.sources],
+        record.raw_corpus,
+    )
+    if live_tables:
+        save_duckdb_snapshot(deck_id, export_tables_snapshot(deck_id, max_rows_per_table=2000))
 
     added_names = ", ".join(s.filename for s in new_sources)
     record.discussion.append(
@@ -772,6 +969,7 @@ async def discuss_deck_brief(
         client_label=record.title,
         access_token=user.access_token,
     )
+    deck_rag_ctx, product_catalog_ctx, analytics_ctx = _build_rich_contexts(record, user, seller_ctx, req.message)
 
     reply_msg, updated_brief, learned_prefs, provider_used, warning = await asyncio.to_thread(
         process_discussion_turn,
@@ -783,6 +981,9 @@ async def discuss_deck_brief(
         execution_mode=eff_mode,
         user_creds=user_creds,
         strict_live=strict_live,
+            deck_rag_ctx=deck_rag_ctx,
+            product_catalog_ctx=product_catalog_ctx,
+            analytics_ctx=analytics_ctx,
     )
 
     record.discussion.append(reply_msg)
@@ -831,6 +1032,8 @@ async def upload_corporate_pptx_template(
     if not (file.filename or "").lower().endswith(".pptx"):
         raise HTTPException(status_code=400, detail="File template korporat harus berformat .pptx")
     raw = await file.read()
+    if len(raw) > 30 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Ukuran template .pptx maksimal 30MB.")
     if len(raw) < 100:
         raise HTTPException(status_code=400, detail="File .pptx template tidak valid atau kosong.")
 
@@ -839,7 +1042,19 @@ async def upload_corporate_pptx_template(
     (settings.template_dir / safe_tpl).write_bytes(raw)
     record.custom_template_filename = safe_tpl
     save_deck(record, user.access_token)
-    return {"uploaded": True, "template_filename": safe_tpl, "original_name": file.filename}
+
+    master_profile = None
+    try:
+        master_profile = await asyncio.to_thread(analyze_pptx_master, raw, file.filename or safe_tpl)
+    except Exception:
+        master_profile = None
+
+    return {
+        "uploaded": True,
+        "template_filename": safe_tpl,
+        "original_name": file.filename,
+        "master_profile": master_profile.model_dump() if master_profile else None,
+    }
 
 
 @app.post("/api/v1/decks/{deck_id}/outline/generate")
@@ -856,14 +1071,15 @@ async def generate_deck_outline_endpoint(
     eff_mode, strict_live, user_creds = _resolve_execution_policy(req.execution_mode, user, vault)
 
     seller_profile, _ = seller_ctx.get_profile_with_status(user.user_id, user.access_token)
-    kb_hits = seller_ctx.search_kb_chunks(user.user_id, record.title, access_token=user.access_token, top_k=5)
-    seller_docs_ctx = "\n".join(f"- [{h['filename']}] {h['text']}" for h in kb_hits)
+    seller_docs_ctx = seller_ctx.get_company_docs_prompt_context(user.user_id, record.title, access_token=user.access_token, top_k=5)
     db_memory_ctx, mem_sources = mem_store.build_unified_db_context(
         user_id=user.user_id,
         project_id=deck_id,
         client_label=record.title,
         access_token=user.access_token,
     )
+    deck_rag_ctx, product_catalog_ctx, analytics_ctx = _build_rich_contexts(record, user, seller_ctx, record.brief.goal or record.title)
+    active_recipe = get_recipe(user.user_id, record.brief.recipe_id) if record.brief.recipe_id else None
 
     outline, provider_used, warning = await asyncio.to_thread(
         generate_slide_outline,
@@ -874,6 +1090,10 @@ async def generate_deck_outline_endpoint(
         execution_mode=eff_mode,
         user_creds=user_creds,
         strict_live=strict_live,
+        deck_rag_ctx=deck_rag_ctx,
+        product_catalog_ctx=product_catalog_ctx,
+        analytics_ctx=analytics_ctx,
+        recipe=active_recipe,
     )
     record.brief.confirmed = True
     record.outline = outline
@@ -908,10 +1128,12 @@ async def explore_deck_duckdb(
     req: SqlExploreRequest,
     user: AuthenticatedUser = Depends(resolve_user),
     vault: CredentialVault = Depends(get_vault),
+    seller_ctx: SellerContextStore = Depends(get_seller_ctx),
 ) -> dict[str, Any]:
     """Stage 3 Interactive NL-to-SQL DuckDB Data Explorer (strict read-only SQL!)."""
     record = _require_deck(deck_id, user)
     eff_mode, strict_live, user_creds = _resolve_execution_policy(req.execution_mode, user, vault)
+    deck_rag_ctx, product_catalog_ctx, analytics_ctx = _build_rich_contexts(record, user, seller_ctx, req.question or record.title)
     try:
         res, provider_used, warning = await asyncio.to_thread(
             run_nl_to_sql_explore,
@@ -921,6 +1143,9 @@ async def explore_deck_duckdb(
             execution_mode=eff_mode,
             user_creds=user_creds,
             strict_live=strict_live,
+            deck_rag_ctx=deck_rag_ctx,
+            product_catalog_ctx=product_catalog_ctx,
+            analytics_ctx=analytics_ctx,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -988,14 +1213,15 @@ async def generate_deck_stream(
     eff_mode, strict_live, user_creds = _resolve_execution_policy(req.execution_mode, user, vault)
 
     seller_profile, _ = seller_ctx.get_profile_with_status(user.user_id, user.access_token)
-    kb_hits = seller_ctx.search_kb_chunks(user.user_id, record.title, access_token=user.access_token, top_k=5)
-    seller_docs_ctx = "\n".join(f"- [{h['filename']}] {h['text']}" for h in kb_hits)
+    seller_docs_ctx = seller_ctx.get_company_docs_prompt_context(user.user_id, record.title, access_token=user.access_token, top_k=5)
     db_memory_ctx, mem_sources = mem_store.build_unified_db_context(
         user_id=user.user_id,
         project_id=deck_id,
         client_label=record.title,
         access_token=user.access_token,
     )
+    deck_rag_ctx, product_catalog_ctx, analytics_ctx = _build_rich_contexts(record, user, seller_ctx, record.brief.goal or record.title)
+    active_recipe = get_recipe(user.user_id, record.brief.recipe_id) if record.brief.recipe_id else None
 
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
@@ -1019,6 +1245,10 @@ async def generate_deck_stream(
                     execution_mode=eff_mode,
                     user_creds=user_creds,
                     strict_live=strict_live,
+                    deck_rag_ctx=deck_rag_ctx,
+                    product_catalog_ctx=product_catalog_ctx,
+                    analytics_ctx=analytics_ctx,
+                    recipe=active_recipe,
                 )
                 record.outline = outline
                 record.brief.confirmed = True
@@ -1032,6 +1262,10 @@ async def generate_deck_stream(
                 execution_mode=eff_mode,
                 user_creds=user_creds,
                 strict_live=strict_live,
+                deck_rag_ctx=deck_rag_ctx,
+                product_catalog_ctx=product_catalog_ctx,
+                analytics_ctx=analytics_ctx,
+                recipe=active_recipe,
                 progress_cb=_emit,
             )
             record.slides = slides
@@ -1075,11 +1309,15 @@ async def generate_deck_stream(
 
     async def _sse_generator():
         while True:
-            item = await queue.get()
-            if item is None:
-                break
-            ev_name = item.get("event", "progress")
-            yield f"event: {ev_name}\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=12.0)
+                if item is None:
+                    break
+                ev_name = item.get("event", "progress")
+                yield f"event: {ev_name}\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+            except asyncio.TimeoutError:
+                yield ": ping\n\n"
+
 
     return StreamingResponse(
         _sse_generator(),
@@ -1096,10 +1334,13 @@ async def save_deck_slides(
     mem_store: CumulativeMemoryStore = Depends(get_memory_store),
 ) -> dict[str, Any]:
     record = _require_deck(deck_id, user)
+    old_slides = record.slides
     for idx, sl in enumerate(req.slides, start=1):
         sl.slide_number = idx
     record.slides = req.slides
     save_deck(record, user.access_token)
+    
+    mem_store.record_edit_diff_learning(user.user_id, record.title, old_slides, record.slides, access_token=user.access_token)
 
     if req.record_learning and req.learning_note.strip():
         mem_store.record_memory(
@@ -1121,11 +1362,13 @@ async def refine_slide_endpoint(
     req: SlideRefineRequest,
     user: AuthenticatedUser = Depends(resolve_user),
     vault: CredentialVault = Depends(get_vault),
+    seller_ctx: SellerContextStore = Depends(get_seller_ctx),
     mem_store: CumulativeMemoryStore = Depends(get_memory_store),
 ) -> dict[str, Any]:
     """Stage 5: Fast ~5s Per-Slide AI Refine + Continuous Self-Learning into `agent_memory`."""
     record = _require_deck(deck_id, user)
     eff_mode, strict_live, user_creds = _resolve_execution_policy(req.execution_mode, user, vault)
+    deck_rag_ctx, product_catalog_ctx, analytics_ctx = _build_rich_contexts(record, user, seller_ctx, req.instruction or record.title)
 
     try:
         refined_slide, learning_summary, provider_used, warning = await asyncio.to_thread(
@@ -1136,6 +1379,9 @@ async def refine_slide_endpoint(
             execution_mode=eff_mode,
             user_creds=user_creds,
             strict_live=strict_live,
+            deck_rag_ctx=deck_rag_ctx,
+            product_catalog_ctx=product_catalog_ctx,
+            analytics_ctx=analytics_ctx,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1172,7 +1418,9 @@ async def refine_slide_endpoint(
 async def export_deck_endpoint(
     deck_id: str,
     fmt: str,
+    mode: ExportMode = Query(default="client"),
     user: AuthenticatedUser = Depends(resolve_user),
+    seller_ctx: SellerContextStore = Depends(get_seller_ctx),
 ) -> Response:
     record = _require_deck(deck_id, user)
     if not record.slides:
@@ -1180,24 +1428,520 @@ async def export_deck_endpoint(
 
     clean_fmt = fmt.lower().strip()
     if clean_fmt == "pptx":
-        raw = await asyncio.to_thread(export_deck_to_pptx_bytes, record)
+        template_path: Path | None = None
+        if record.custom_template_filename:
+            cand = settings.template_dir / record.custom_template_filename
+            if cand.exists():
+                template_path = cand
+        if template_path is None:
+            company_tpl = seller_ctx.get_company_template_path(user.user_id)
+            if company_tpl and Path(company_tpl).exists():
+                template_path = Path(company_tpl)
+
+        raw = await asyncio.to_thread(export_deck_to_pptx, record, template_path=template_path, mode=mode)
         return Response(
             content=raw,
             media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
             headers={"Content-Disposition": f'attachment; filename="{_safe_filename(record.title, "pptx")}"'},
         )
     if clean_fmt == "html":
-        raw = await asyncio.to_thread(export_deck_to_html_bytes, record)
+        html_str = await asyncio.to_thread(export_deck_to_html, record, mode=mode)
         return Response(
-            content=raw,
+            content=html_str.encode("utf-8"),
             media_type="text/html; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{_safe_filename(record.title, "html")}"'},
         )
     if clean_fmt == "pdf":
-        raw = await asyncio.to_thread(export_deck_to_pdf_bytes, record)
+        raw = await asyncio.to_thread(export_deck_to_pdf, record, mode=mode)
         return Response(
             content=raw,
             media_type="application/pdf",
             headers={"Content-Disposition": f'attachment; filename="{_safe_filename(record.title, "pdf")}"'},
         )
     raise HTTPException(status_code=400, detail="Format export harus salah satu dari: pptx, html, pdf.")
+
+@app.put("/api/v1/memory/{memory_id}/pin")
+async def pin_memory_endpoint(
+    memory_id: str,
+    req: MemoryPinRequest,
+    user: AuthenticatedUser = Depends(resolve_user),
+    mem_store: CumulativeMemoryStore = Depends(get_memory_store),
+) -> dict[str, Any]:
+    mem_store.pin_memory(user.user_id, memory_id, req.pinned, access_token=user.access_token)
+    return {"pinned": req.pinned, "memory_id": memory_id}
+
+@app.post("/api/v1/memory")
+async def add_manual_sop(
+    req: ManualSopCreateRequest,
+    user: AuthenticatedUser = Depends(resolve_user),
+    mem_store: CumulativeMemoryStore = Depends(get_memory_store),
+) -> dict[str, Any]:
+    mem = mem_store.add_manual_sop(user.user_id, req.summary, category=req.category, pinned=req.pinned, access_token=user.access_token)
+    return {"memory": mem}
+
+@app.post("/api/v1/company/kb/qa")
+async def kb_qa_endpoint(
+    req: KbQaRequest,
+    user: AuthenticatedUser = Depends(resolve_user),
+    vault: CredentialVault = Depends(get_vault),
+    seller_ctx: SellerContextStore = Depends(get_seller_ctx),
+) -> dict[str, Any]:
+    creds = vault.get_decrypted_credentials(user.user_id, access_token=user.access_token)
+    res = await asyncio.to_thread(seller_ctx.answer_kb_question, user.user_id, req.question, category=req.category, user_creds=creds, access_token=user.access_token, execution_mode=req.execution_mode)
+    return res
+
+@app.post("/api/v1/company/template")
+async def upload_company_template(
+    file: UploadFile = File(...),
+    user: AuthenticatedUser = Depends(resolve_user),
+    seller_ctx: SellerContextStore = Depends(get_seller_ctx),
+) -> dict[str, Any]:
+    if not (file.filename or "").lower().endswith(".pptx"):
+        raise HTTPException(status_code=400, detail="File template perusahaan harus berformat .pptx")
+    raw = await file.read()
+    if len(raw) > 30 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Ukuran template .pptx maksimal 30MB.")
+    if len(raw) < 100:
+        raise HTTPException(status_code=400, detail="File .pptx template tidak valid atau kosong.")
+    seller_ctx.save_company_template(user.user_id, file.filename or "template.pptx", raw)
+    master_profile = seller_ctx.inspect_company_template(user.user_id)
+    return {
+        "uploaded": True,
+        "master_profile": master_profile.model_dump() if master_profile else None,
+    }
+
+
+@app.get("/api/v1/company/template/inspect")
+async def inspect_company_template_endpoint(
+    user: AuthenticatedUser = Depends(resolve_user),
+    seller_ctx: SellerContextStore = Depends(get_seller_ctx),
+) -> dict[str, Any]:
+    prof = seller_ctx.inspect_company_template(user.user_id)
+    return {"profile": prof.model_dump() if prof else None}
+
+
+# ==============================================================================
+# v3.0: DECK RECIPES & CLONE MY .PPTX
+# ==============================================================================
+@app.get("/api/v1/recipes")
+async def list_deck_recipes(
+    user: AuthenticatedUser = Depends(resolve_user),
+) -> dict[str, Any]:
+    recipes = list_recipes(user.user_id)
+    return {"recipes": [r.model_dump() for r in recipes]}
+
+
+@app.post("/api/v1/recipes")
+async def create_custom_deck_recipe(
+    req: DeckRecipe,
+    user: AuthenticatedUser = Depends(resolve_user),
+) -> dict[str, Any]:
+    saved = save_custom_recipe(user.user_id, req)
+    return {"recipe": saved.model_dump()}
+
+
+@app.post("/api/v1/recipes/clone-pptx")
+async def clone_deck_recipe_from_pptx(
+    file: UploadFile = File(...),
+    custom_name: str = Form(default=""),
+    user: AuthenticatedUser = Depends(resolve_user),
+) -> dict[str, Any]:
+    if not (file.filename or "").lower().endswith(".pptx"):
+        raise HTTPException(status_code=400, detail="File referensi harus berformat .pptx")
+    raw = await file.read()
+    if len(raw) > 30 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Ukuran file .pptx maksimal 30MB.")
+    if len(raw) < 100:
+        raise HTTPException(status_code=400, detail="File .pptx tidak valid atau kosong.")
+    try:
+        recipe = await asyncio.to_thread(
+            clone_recipe_from_pptx,
+            user.user_id,
+            file.filename or "template.pptx",
+            raw,
+            custom_name.strip(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"recipe": recipe.model_dump()}
+
+
+@app.delete("/api/v1/recipes/{recipe_id}")
+async def delete_deck_recipe_endpoint(
+    recipe_id: str,
+    user: AuthenticatedUser = Depends(resolve_user),
+) -> dict[str, Any]:
+    ok = delete_recipe(user.user_id, recipe_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Recipe tidak ditemukan atau merupakan recipe bawaan.")
+    return {"deleted": True, "recipe_id": recipe_id}
+
+
+# ==============================================================================
+# v3.0: VISUAL ASSET LIBRARY & AI IMAGE GENERATOR
+# ==============================================================================
+@app.get("/api/v1/assets")
+async def list_visual_assets_endpoint(
+    category: str = Query(default=""),
+    include_builtin: bool = Query(default=True),
+    user: AuthenticatedUser = Depends(resolve_user),
+) -> dict[str, Any]:
+    items = list_assets(user.user_id, category=category, include_builtin=include_builtin)
+    serialized = [it.model_dump() if hasattr(it, "model_dump") else it for it in items]
+    return {"assets": serialized, "count": len(serialized)}
+
+
+@app.post("/api/v1/assets/upload")
+async def upload_visual_asset_endpoint(
+    file: UploadFile = File(...),
+    title: str = Form(default=""),
+    category: str = Form(default="Executive Strategy & Boardroom"),
+    user: AuthenticatedUser = Depends(resolve_user),
+) -> dict[str, Any]:
+    raw = await file.read()
+    if len(raw) > 30 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Ukuran file gambar maksimal 30MB.")
+    if not raw:
+        raise HTTPException(status_code=400, detail="File gambar kosong.")
+    filename = file.filename or "asset.png"
+    eff_title = title.strip() or Path(filename).stem.replace("_", " ").replace("-", " ").title()
+    eff_category = category.strip() or "Executive Strategy & Boardroom"
+    try:
+        item = save_user_asset(user.user_id, eff_title, eff_category, raw, filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    serialized = item.model_dump() if hasattr(item, "model_dump") else item
+    return {"asset": serialized}
+
+
+@app.delete("/api/v1/assets/{asset_id}")
+async def delete_visual_asset_endpoint(
+    asset_id: str,
+    user: AuthenticatedUser = Depends(resolve_user),
+) -> dict[str, Any]:
+    ok = delete_user_asset(user.user_id, asset_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Visual asset tidak ditemukan atau merupakan asset bawaan.")
+    return {"deleted": True, "asset_id": asset_id}
+
+
+@app.post("/api/v1/decks/{deck_id}/slides/{slide_number}/generate-visual")
+async def generate_slide_visual_endpoint(
+    deck_id: str,
+    slide_number: int,
+    req: GenerateVisualRequest,
+    user: AuthenticatedUser = Depends(resolve_user),
+    vault: CredentialVault = Depends(get_vault),
+) -> dict[str, Any]:
+    record = _require_deck(deck_id, user)
+    target_slide = next((s for s in record.slides if s.slide_number == slide_number), None)
+    if not target_slide:
+        raise HTTPException(status_code=404, detail=f"Slide {slide_number} tidak ditemukan.")
+
+    user_creds: dict[str, str] = {}
+    if user.is_authenticated or req.execution_mode == "live_byok":
+        try:
+            user_creds = vault.get_decrypted_credentials(user.user_id, access_token=user.access_token)
+        except Exception:
+            user_creds = {}
+
+    eff_mode = (
+        "live_byok"
+        if (req.execution_mode == "live_byok" and LiveLLMClient().is_live_ready(user_creds))
+        else "free_python"
+    )
+    prompt_text = (req.prompt or target_slide.hero_image_prompt or target_slide.action_title or record.title).strip()
+    dark_mode = (
+        record.brief.theme_id in ("corporate-dark", "obsidian-gold", "midnight-cobalt")
+        or target_slide.layout == "cover"
+    )
+
+    data_url, source_label = await asyncio.to_thread(
+        generate_or_render_slide_visual,
+        prompt_text,
+        style=req.style,
+        brand_hex=record.brief.brand_color or "#059669",
+        dark_mode=dark_mode,
+        user_creds=user_creds or None,
+        execution_mode=eff_mode,
+        use_ai_if_available=req.use_ai_if_available,
+        customer_industry=record.brief.customer_industry or "",
+    )
+    target_slide.hero_image_data_url = data_url
+    target_slide.hero_image_prompt = prompt_text
+    target_slide.hero_image_style = req.style
+    save_deck(record, user.access_token)
+    return {
+        "deck": record.model_dump(mode="json"),
+        "slide": target_slide.model_dump(mode="json"),
+        "source": source_label,
+    }
+
+
+# ==============================================================================
+# v3.0: 1-CLICK QBR DATA REFRESH
+# ==============================================================================
+@app.post("/api/v1/decks/{deck_id}/refresh-data")
+async def refresh_deck_data_endpoint(
+    deck_id: str,
+    files: list[UploadFile] = File(...),
+    user: AuthenticatedUser = Depends(resolve_user),
+) -> dict[str, Any]:
+    record = _require_deck(deck_id, user)
+    file_tuples: list[tuple[str, bytes]] = []
+    for f in files or []:
+        if f.filename:
+            raw = await f.read()
+            if len(raw) > 30 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail=f"File {f.filename} terlalu besar (Maks 30MB).")
+            if raw:
+                file_tuples.append((f.filename, raw))
+
+    if not file_tuples:
+        raise HTTPException(status_code=400, detail="Unggah minimal satu file Excel/CSV untuk refresh data.")
+
+    new_sources, new_corpus, live_tables, pii_cnt = await asyncio.to_thread(
+        ingest_universal_inputs,
+        deck_id,
+        "",
+        "",
+        file_tuples,
+    )
+    record.sources.extend(new_sources)
+    if new_corpus:
+        record.raw_corpus = (record.raw_corpus + "\n\n" + new_corpus).strip()[:120000]
+    record.tables = live_tables or record.tables
+    record.pii_redacted_count += pii_cnt
+
+    if live_tables:
+        save_duckdb_snapshot(deck_id, export_tables_snapshot(deck_id, max_rows_per_table=2000))
+
+    updated_slides, refreshed_count, changes_log = await asyncio.to_thread(
+        refresh_deck_slides_from_duckdb,
+        record,
+    )
+    record.slides = updated_slides
+    record.revision_count += 1
+    save_deck(record, user.access_token)
+    return {
+        "deck": record.model_dump(mode="json"),
+        "refreshed_slides": refreshed_count,
+        "changes": changes_log,
+    }
+
+
+# ==============================================================================
+# v3.0: CROSS-APP HANDOFF (APP #1 `RFP ARCHITECT` & APP #2 `ACCOUNTPILOT`)
+# ==============================================================================
+@app.get("/api/v1/handoff/sources")
+async def list_handoff_sources_endpoint(
+    user: AuthenticatedUser = Depends(resolve_user),
+) -> dict[str, Any]:
+    items = list_handoff_sources(user.user_id, user.access_token)
+    return {"sources": [s.model_dump() for s in items]}
+
+
+@app.post("/api/v1/handoff/import")
+async def import_handoff_to_deck_endpoint(
+    req: HandoffImportRequest,
+    user: AuthenticatedUser = Depends(resolve_user),
+    vault: CredentialVault = Depends(get_vault),
+    seller_ctx: SellerContextStore = Depends(get_seller_ctx),
+    mem_store: CumulativeMemoryStore = Depends(get_memory_store),
+) -> dict[str, Any]:
+    try:
+        payload = await asyncio.to_thread(
+            load_handoff_payload,
+            req.source_app,
+            req.record_id,
+            user.user_id,
+            user.access_token,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if req.execution_mode == "free_python" or not _is_supabase_live_session(user):
+        eff_mode: ExecutionMode = "free_python"
+        strict_live = False
+        user_creds: dict[str, str] = {}
+    else:
+        eff_mode, strict_live, user_creds = _resolve_execution_policy(req.execution_mode, user, vault)
+
+    deck_id = f"deck-{uuid.uuid4().hex[:10]}"
+    title = str(payload.get("title") or f"Executive Deck — {req.source_app.replace('_', ' ').title()}").strip()[:160]
+    raw_corpus = str(payload.get("raw_corpus") or payload.get("corpus") or payload.get("summary") or title).strip()
+    client_name = str(payload.get("client_name") or payload.get("customer_name") or "").strip()
+    industry = str(payload.get("industry") or payload.get("customer_industry") or "").strip()
+    audience = str(payload.get("audience") or "Executive / BoD & Procurement").strip()
+    goal = str(payload.get("goal") or payload.get("summary") or f"Strategic pitch for {client_name or title}").strip()
+
+    raw_sources = payload.get("sources")
+    sources: list[DeckSourceItem] = []
+    if isinstance(raw_sources, list):
+        for s in raw_sources:
+            if isinstance(s, DeckSourceItem):
+                sources.append(s)
+            elif isinstance(s, dict):
+                try:
+                    sources.append(DeckSourceItem.model_validate(s))
+                except Exception:
+                    continue
+    if not sources:
+        sources.append(
+            DeckSourceItem(
+                source_id=f"src-handoff-{uuid.uuid4().hex[:6]}",
+                filename=f"{req.source_app}:{req.record_id}",
+                source_type="text",
+                char_count=len(raw_corpus),
+                excerpt=raw_corpus[:400],
+            )
+        )
+
+    active_recipe = get_recipe(user.user_id, req.recipe_id) if req.recipe_id else None
+    seller_profile, _ = seller_ctx.get_profile_with_status(user.user_id, user.access_token)
+    db_memory_ctx, mem_sources = mem_store.build_unified_db_context(
+        user_id=user.user_id,
+        project_id=deck_id,
+        client_label=title,
+        access_token=user.access_token,
+    )
+
+    eff_theme = (
+        req.theme_id
+        if req.theme_id in _VALID_THEMES
+        else (active_recipe.recommended_theme if active_recipe else "navy-emerald")
+    )
+    brief = LockedDeckBrief(
+        audience=audience,
+        goal=goal,
+        core_thesis=str(payload.get("core_thesis") or "")[:320],
+        slide_count=active_recipe.slide_count if active_recipe else 8,
+        density="balanced",
+        output_language="en" if str(payload.get("output_language") or "id") == "en" else "id",
+        currency="USD" if str(payload.get("currency") or "IDR") == "USD" else "IDR",
+        theme_id=eff_theme,
+        brand_color=seller_profile.brand_color or "#059669",
+        brand_name=seller_profile.company_name or "",
+        brand_logo_data_url=seller_profile.brand_logo_data_url or "",
+        story_strategy=active_recipe.story_strategy if active_recipe else "customer_pitch",
+        customer_name=client_name,
+        customer_industry=industry,
+        call_to_action=str(payload.get("call_to_action") or "")[:240],
+        recipe_id=active_recipe.recipe_id if active_recipe else req.recipe_id,
+        confirmed=True,
+    )
+
+    record = DeckProjectRecord(
+        deck_id=deck_id,
+        user_id=user.user_id,
+        title=title,
+        status="DISCUSSING",
+        sources=sources,
+        raw_corpus=raw_corpus,
+        brief=brief,
+        memory_sources_used=mem_sources,
+        created_at=_now_iso(),
+        updated_at=_now_iso(),
+    )
+
+    _rag_store_singleton.index_deck_documents(
+        deck_id,
+        user.user_id,
+        [s.model_dump() for s in sources],
+        raw_corpus,
+    )
+    seller_docs_ctx = seller_ctx.get_company_docs_prompt_context(
+        user.user_id, title, access_token=user.access_token, top_k=5
+    )
+    deck_rag_ctx, product_catalog_ctx, analytics_ctx = _build_rich_contexts(
+        record, user, seller_ctx, goal or title
+    )
+
+    outline, prov_out, warn_out = await asyncio.to_thread(
+        generate_slide_outline,
+        record,
+        seller_profile=seller_profile,
+        seller_docs_ctx=seller_docs_ctx,
+        db_memory_ctx=db_memory_ctx,
+        execution_mode=eff_mode,
+        user_creds=user_creds,
+        strict_live=strict_live,
+        deck_rag_ctx=deck_rag_ctx,
+        product_catalog_ctx=product_catalog_ctx,
+        analytics_ctx=analytics_ctx,
+        recipe=active_recipe,
+    )
+    record.outline = outline
+    record.status = "OUTLINED"
+    record.llm_provider_used = prov_out
+    record.llm_warning = warn_out
+
+    slides, score, notes, revisions, prov_build, warn_build = await asyncio.to_thread(
+        build_full_deck_pipeline,
+        record,
+        seller_profile=seller_profile,
+        seller_docs_ctx=seller_docs_ctx,
+        db_memory_ctx=db_memory_ctx,
+        execution_mode=eff_mode,
+        user_creds=user_creds,
+        strict_live=strict_live,
+        deck_rag_ctx=deck_rag_ctx,
+        product_catalog_ctx=product_catalog_ctx,
+        analytics_ctx=analytics_ctx,
+        recipe=active_recipe,
+    )
+    record.slides = slides
+    record.quality_score = score
+    record.critique_notes = notes
+    record.revision_count += revisions
+    record.status = "READY"
+    record.llm_provider_used = prov_build
+    if warn_build:
+        record.llm_warning = warn_build
+
+    save_deck(record, user.access_token)
+    return record.model_dump(mode="json")
+
+@app.post("/api/v1/decks/{deck_id}/slides/add")
+async def add_deck_slide(
+    deck_id: str,
+    req: SlideAddRequest,
+    user: AuthenticatedUser = Depends(resolve_user),
+) -> dict[str, Any]:
+    record = _require_deck(deck_id, user)
+    new_slide = req.slide or DeckSlide(
+        slide_number=len(record.slides) + 1,
+        layout=req.layout,
+        action_title=req.action_title
+    )
+    if req.insert_after is not None:
+        record.slides.insert(req.insert_after, new_slide)
+    else:
+        record.slides.append(new_slide)
+        
+    for idx, sl in enumerate(record.slides, start=1):
+        sl.slide_number = idx
+    save_deck(record, user.access_token)
+    return record.model_dump(mode="json")
+
+@app.post("/api/v1/decks/{deck_id}/slides/reorder")
+async def reorder_deck_slides(
+    deck_id: str,
+    req: SlideReorderRequest,
+    user: AuthenticatedUser = Depends(resolve_user),
+) -> dict[str, Any]:
+    record = _require_deck(deck_id, user)
+    new_slides = []
+    slide_map = {s.slide_number: s for s in record.slides}
+    for sn in req.slide_numbers:
+        if sn in slide_map:
+            new_slides.append(slide_map[sn])
+    for s in record.slides:
+        if s.slide_number not in req.slide_numbers:
+            new_slides.append(s)
+            
+    for idx, sl in enumerate(new_slides, start=1):
+        sl.slide_number = idx
+    record.slides = new_slides
+    save_deck(record, user.access_token)
+    return record.model_dump(mode="json")

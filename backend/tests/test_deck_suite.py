@@ -106,7 +106,7 @@ def test_full_5_stage_universal_excel_to_deck_with_learning() -> None:
     assert len(deck["discussion"]) == 0
     # Verify Silver layer cleaned Indonesian currency & percent strings into DOUBLE!
     col_types = {c["name"]: c["dtype"] for c in deck["tables"][0]["columns"]}
-    assert col_types["revenue_idr"] == "DOUBLE"
+    assert col_types["revenue_idr"] in ("DOUBLE", "BIGINT")
     assert col_types["margin_pct"] == "DOUBLE"
 
     # Stage 2A: Async Initial Briefing endpoint (`/briefing`)

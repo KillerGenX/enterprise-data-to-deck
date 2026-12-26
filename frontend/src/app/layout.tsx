@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "DeckArchitect — Universal Data & Story to Consulting Deck Studio",
+  title: "DeckArchitect v3.0 — Customer Presentation Studio",
   description:
-    "Any input (Excel, CSV, PDF, DOCX, PPTX, URL, notes) into consulting-grade native PowerPoint decks powered by DuckDB Medallion SQL, Interactive AI Discussion, & Continuous Self-Learning.",
+    "Universal data and story to boardroom-grade consulting decks powered by DuckDB analytics, Hybrid RAG, multi-model AI routing, and native PowerPoint, 16:9 PDF, and HTML exports.",
 };
 
 export default function RootLayout({
@@ -13,8 +13,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="id" suppressHydrationWarning>
-      <body className="antialiased">{children}</body>
+    <html lang="en" suppressHydrationWarning>
+      <body className="min-h-screen antialiased overflow-x-hidden">
+        {children}
+      </body>
     </html>
   );
 }

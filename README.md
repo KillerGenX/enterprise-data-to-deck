@@ -1,79 +1,108 @@
-# DeckArchitect — Universal Data & Story to Consulting Deck Studio (v1.0 MVP)
+# DeckArchitect v3.0 — Cinematic Customer Presentation & Data-to-Deck Studio
 
-> **Part of the Unified Enterprise AI Solutions Portfolio Suite (App #3 of 4)** — demonstrating **Data Engineering (DuckDB Medallion SQL)**, **Applied AI Engineering (Multi-Agent + Interactive Human-in-the-Loop Discussion)**, **Continuous Institutional Memory (`agent_memory`)**, and **Native Consulting Office Automation (`.pptx` / `.html` / `.pdf`)**.
+> **Part of the Unified Enterprise AI Solutions Portfolio Suite (App #3 of 4)** — built to outperform **Gamma**, **Beautiful.ai**, **Chronicle**, and **Prezent** for customer-facing executive presentations: combining **AI Photos & 18 Curated Cinematic Artworks**, **10 Executive Playbook Recipes + "Clone My `.pptx` Deck"**, **17 Consulting Layouts & 10 Curated Themes**, **True Corporate `.pptx` Master Analyzer**, **DuckDB Auto-Analytics + 1-Click QBR Refresh**, **Smart Multi-Model AI Routing (`fast` vs `deep`)**, **Cross-App Handoff (App #1 `RFP Architect` + App #2 `AccountPilot`)**, and **Dual-Mode Deliverables (`.pptx` · 16:9 Visual `.pdf` · Offline Interactive `.html`)**.
 
 **Repository:** `https://github.com/KillerGenX/enterprise-data-to-deck`  
-**Current Maturity:** **~30% (Working Full-Stack MVP Foundation)** — core end-to-end 4-step Wizard, DuckDB Silver/Gold SQL engine, Live Vertex AI / BYOK integration, Supabase 2-way sync, and native PowerPoint chart export are live and verified; advanced visual slide craft, relational multi-table joins, and enterprise collaboration are mapped in the Roadmap below.
+**Design System:** **Warm Boutique Executive 2026** (Warm Archival Ivory `#FAF9F6` default + Warm Obsidian `#0F0F0E` dark mode, sticky recessed stone sidebar `#F5F3EE`, charcoal CTAs `#18181B`, restrained emerald `#059669`, Framer Motion spring choreography, portalized `SlideOverDrawer`s & `StyledSelect`, and global `Ctrl+K` Command Palette).
 
 ---
 
-## 1. Current State — What Is Built & Verified Today (v1.0)
+## 1. Shared Portfolio Suite (`enterprise-ai-suite`)
 
-### 4-Step Guided Wizard Workflow
-| Step | Name | Implemented Capabilities |
+| App | Product | Shared Supabase Tables |
 |---|---|---|
-| **Step 1** | **Universal Intake** | Single calm intake card accepting **Excel multi-sheet (`.xlsx`/`.xlsm`), CSV/TSV, JSON** (loaded into DuckDB in `< 0.5s`) combined with **PDF, DOCX, existing PPTX, pasted meeting/email notes, or public web URLs** (SSRF-guarded + Pre-LLM PII redaction). |
-| **Step 2** | **Interactive AI Discussion** | Instant jump after file ingestion showing verified DuckDB table counts & rows while AI analyzes the actual data with a **live elapsed-seconds progress banner** (zero silent frozen spinners). AI summarizes key findings, offers clickable **Quick-Reply Chips**, updates the **Locked Deck Brief**, and saves preferences (`deck_preference`) to AI memory. |
-| **Step 3** | **Editable Outline & DuckDB SQL Explorer** | Scannable 1-line slide outline editor (edit *Action Titles*, swap layout, reorder, add/delete slides) paired with an interactive **DuckDB NL-to-SQL Data Explorer** (strictly read-only `SELECT`/`WITH` whitelist) with live Recharts previews and **`+ Pin as Slide`**. |
-| **Step 4** | **Live 16:9 Slide Studio & Exporters** | Real-time **SSE Multi-Agent Build** (`DuckDB Gold SQL → Slide Architect → Fact-Check Critic` with Pass #1 preservation resilience), 16:9 interactive Recharts preview across 8 consulting layouts, inline text editing, **Per-Slide AI Refine (~5s)** with continuous self-learning (`deck_correction`), custom Brand Theme/Color/Logo + Corporate `.pptx` Template upload, and native **`.pptx` (real native editable PowerPoint charts)**, standalone **`.html`**, and **`.pdf`** exports. |
-
-### Shared Enterprise AI Suite Integration (`enterprise-ai-suite`)
-- **Multi-User Auth & Encrypted BYOK Vault:** 100% synced 2-way with **App #1 (`RFP Architect`)** and **App #2 (`AccountPilot`)** via Supabase RLS (`public.user_credentials` with AES-256 Fernet encryption supporting **Google Cloud Vertex AI Service Account JSON**, **Gemini AI Studio**, and **OpenAI-Compatible** endpoints with live `/models` discovery).
-- **Unified `My Company` Context Hub:** Shared `seller_profiles`, chunked RAG knowledge base (`kb_documents` / `kb_chunks`), and Universal AI Product Catalog (`product_catalog`).
-- **Database Persistence & Continuous AI Learning:** Decks persist 2-way in local SQLite + Supabase RLS (`public.deck_projects`, schema in [`docs/supabase_schema_deck.sql`](docs/supabase_schema_deck.sql)), while user style preferences (`deck_preference`), slide edits (`deck_correction`), and completed decks (`deck_pattern`) compound inside shared **`public.agent_memory`**.
-- **Public Demo Sandbox (`Rp 0`):** Unauthenticated visitors can test the full 4-step workflow immediately using 2 pre-seeded synthetic demos (including a live 24-row DuckDB Enterprise Q1–Q4 dataset).
+| **App #1** | **RFP Architect v6.0** (`enterprise-rfp-architect`) — Tender Shredding, Hybrid RAG, Deal Desk & 4-Format Proposals | `rfp_projects`, `rfp_project_chunks`, plus shared suite tables |
+| **App #2** | **AccountPilot** (`autonomous-account-strategy-agent`) — Proactive Account Strategy & Pitch Handoffs | `agent_accounts`, plus shared suite tables |
+| **App #3** *(this repo)* | **DeckArchitect v3.0** — Cinematic Customer Presentation & Data-to-Deck Studio | `deck_projects`, plus shared `user_credentials`, `seller_profiles`, `product_catalog`, `kb_documents`, `kb_chunks`, `agent_memory` |
+| **App #4** *(Planned)* | **Enterprise AI Gateway** (`enterprise-ai-gateway`) — Unified Governance, Routing & Audit Layer | Shared credentials, memory & audit tables |
 
 ---
 
-## 2. Roadmap: From 30% MVP to 100% Enterprise Production Standard
+## 2. Architecture & Flow
 
-To elevate **DeckArchitect** from a working 30% full-stack foundation to a true enterprise consulting studio ready for daily executive teams:
-
-### A. Visual & Consulting Slide Craft (High Priority)
-- [ ] **True Master Slide Layout Engine:** Map generated slides natively onto arbitrary corporate `.pptx` slide master placeholders, custom corporate fonts, and branded footer/header grids (not just blank-layout injection).
-- [ ] **Advanced Executive Charts:** Add **Waterfall (Bridge)**, **Stacked 100% Bar**, **Combo Bar + Line**, **Scatter / Quadrant Matrix**, and **Mekko** charts natively in both Recharts preview and `python-pptx`.
-- [ ] **Canvas Direct Manipulation:** Drag-and-drop resize/reposition elements, inline chart data table editing, and automatic overflow typography scaling.
-
-### B. Data Engineering & Analytical Depth (DuckDB)
-- [ ] **Multi-Table Relational Joins & Semantic Layer:** Automatically detect foreign keys across multiple uploaded Excel workbooks / CSV files (e.g., `vendor_payments` + `budget_plan` + `department_master`) and expose a curated semantic metrics layer.
-- [ ] **Large Dataset & Warehouse Connectors:** Direct read-only connectors to **BigQuery**, **PostgreSQL / Supabase**, **Snowflake**, and **Parquet / S3** files alongside local uploads.
-- [ ] **Automated Anomaly & Variance Detection:** Pre-compute MoM/QoQ/YoY deltas, Pareto 80/20 concentrations, and statistical outliers deterministically in Python/DuckDB before prompting the LLM.
-
-### C. AI Responsiveness, Self-Learning & Streaming
-- [ ] **Token-by-Token SSE Streaming Across All Stages:** Stream Stage 2 Discussion replies and Stage 3 Outlines token-by-token so heavy reasoning models feel instantaneous from second 1.
-- [ ] **Active Memory Retrieval & Preference Profiles:** Let users inspect, approve, and pin explicit *"Deck Rules"* learned from past corrections (e.g., *"Always use 3 bullets max for CFO decks"*, *"Always show Margin % next to Revenue"*).
-- [ ] **Smart Model Routing:** Optional fast/deep hybrid routing (fast model for rapid Discussion & SQL exploration, flagship reasoning model for final Narrative & Fact-Check Critique).
-
-### D. Enterprise Governance & Deployment
-- [ ] **Deck Versioning & Team Collaboration:** Slide-level comment threads, revision diffs, approval workflows, and shareable read-only executive web links.
-- [ ] **Scheduled Data-to-Deck Refresh:** Re-run DuckDB SQL queries on refreshed weekly/monthly spreadsheets to auto-regenerate updated QBR/Board decks with one click.
-- [ ] **Production Cloud Deployment:** Deploy Next.js static export to Cloudflare Pages and FastAPI + DuckDB worker to Cloud Run / Fly.io / VPS with automated GitHub Actions CI/CD.
+```mermaid
+flowchart LR
+    H["Cross-App Handoff<br/>RFP Architect + AccountPilot"] --> S1
+    U["Universal Intake<br/>Excel / CSV / PDF 300p / DOCX /<br/>PPTX / Images / EML / URL"] --> D["DuckDB Engine + Analytics<br/>Indo Currency + TOTAL Strip +<br/>Pareto / Trends / Anomalies"]
+    R["10 Playbook Recipes<br/>+ Clone My .pptx"] --> S2
+    M["Corporate .pptx Master DNA<br/>theme1.xml + Fonts + Margins"] --> OUT
+    V["Visual Studio<br/>Vertex Imagen 3 / Gemini / OpenAI<br/>+ 18 Curated HD Artworks"] --> S4
+    D --> S1["1. Sources & Data<br/>Live Preview + Analytics"]
+    S1 --> S2["2. AI Discussion (fast)<br/>Tailored Questions + Brief Lock"]
+    S2 --> S3["3. Outline & SQL (deep/fast)<br/>17 Layouts + Schema Chips + Repair"]
+    S3 --> S4["4. 16:9 Boardroom Studio<br/>10 Themes + 9 Charts + Theater Mode"]
+    S4 --> OUT["Dual-Mode Exports<br/>Client-Safe vs Internal Presenter<br/>PPTX / 16:9 PDF / Offline HTML"]
+    D -.->|"1-Click QBR Refresh"| S4
+    S4 -.->|"Auto Edit-Diff"| MEM["Two-Way Self-Learning<br/>Pinned SOPs (#0) + agent_memory"]
+    MEM -.->|"Rank #0 Grounding"| S2
+```
 
 ---
 
-## 3. Architecture & Tech Stack
+## 3. What Is New in v3.0 (vs Gamma · Beautiful.ai · Chronicle · Prezent)
 
-- **Frontend:** Next.js 15 (Static Export), React 19, TypeScript, Tailwind CSS v4, Recharts, Lucide React, Supabase JS Auth.
-- **Backend:** FastAPI, Python 3.12, **DuckDB** (Medallion Bronze → Silver → Gold read-only SQL), `openpyxl`, `pypdf`, `python-docx`, `python-pptx`, `reportlab`, `cryptography` (AES-256 Fernet), `PyJWT` (native Vertex AI OAuth2 RS256).
-- **Database & Auth:** Shared Supabase PostgreSQL with Row-Level Security (`enterprise-ai-suite`) + local SQLite/DuckDB offline fallback.
+### A. Cinematic Visual Studio & AI Photo/Illustration Engine
+- **AI Image Generation (BYOK):** Native support for **Vertex AI Imagen 3**, **Gemini Native Image (`gemini-2.5-flash-image`)**, and **OpenAI Images (`gpt-image-1` / `dall-e-3`)** with 5 editorial art direction styles (`cinematic_photo`, `editorial_3d`, `architectural_blueprint`, `abstract_silk`, `flat_vector`).
+- **18 Curated High-Res Procedural Artworks (Rp 0 Offline):** 6 executive categories (`Cloud & AI Infrastructure`, `Executive Strategy & Boardroom`, `Cybersecurity & Zero Trust`, `Telecom & Connectivity Grid`, `Financial Growth & Analytics`, `Industrial & Smart Operations`) — 2× supersampled numpy/Pillow artwork cached locally (`0.003s` warm load).
+- **Persistent User Asset Library:** Upload your own PNG/JPEG/WEBP photography, auto-resized and reused across slides inside the Studio **`Visuals`** inspector tab.
+- **Full-Bleed Cinematic Scrims:** Cover & Section Divider slides automatically apply crisp dark gradient scrim overlays over visuals for razor-sharp white executive typography.
+
+### B. 10 Executive Playbook Recipes + "Clone My `.pptx` Deck"
+- **10 Built-In Customer & Board Blueprints:** *Customer Discovery Pitch*, *Commercial Solution Proposal*, *Executive QBR Review*, *Board & CFO Financial Review*, *CIO Architecture Workshop*, *5-Slide Executive Brief*, *Keynote Product Vision*, *Renewal & Expansion Pitch*, *Strategic Diagnostic*, and *Executive Growth / Investor Narrative* — each with tailored Step 2 clarification questions & recommended theme.
+- **Clone My `.pptx`:** Upload any existing `.pptx` deck to extract its slide sequence, shape patterns, visual slots, and theme mood as a reusable custom Playbook Recipe.
+
+### C. 17 Consulting Layouts · 10 Curated Themes · 9 Chart Types
+- **17 Layouts:** `cover`, `section_divider`, `agenda_navigator`, `hero_visual_split`, `kpi_grid`, `chart_insight`, `comparison_split`, `data_table`, `commercial_pricing`, `pricing_tiers` (3-tier commercial cards w/ `Recommended` highlight), `case_study_spotlight` (Challenge · Solution · 3-KPI Verified Impact · Quote), `process_chevron`, `architecture_diagram` (offline 2× Pillow Mermaid renderer), `process_architecture`, `timeline_roadmap`, `matrix_2x2`, and `executive_takeaways`.
+- **10 Executive Themes:** `navy-emerald`, `clean-slate`, `editorial-ivory`, `corporate-dark`, `custom`, **`obsidian-gold`**, **`midnight-cobalt`**, **`forest-editorial`**, **`terracotta-warm`**, and **`nordic-mono`**.
+- **9 Chart Types:** `bar` (McKinsey `highlight_label` focus bar), `horizontal_bar`, `stacked_bar`, `combo` (Bars + Line dual-axis), `waterfall` (emerald/rose/total bridge), `line`, `area`, `donut` (center hero KPI + `%` legend), and `none`.
+
+### D. Corporate `.pptx` Master Analyzer, 1-Click QBR Refresh & Cross-App Handoff
+- **Corporate `.pptx` Master DNA:** Parses `ppt/theme/theme1.xml` corporate fonts, extracted color palette swatches (click-to-copy hex in `My Company`), slide aspect ratio, layout names, and safe header/footer margins — inherited cleanly during `.pptx` export!
+- **1-Click QBR Data Refresh:** Drop a refreshed Excel/CSV file directly inside Slide Studio (`Refresh Data`) to re-execute DuckDB SQL queries and live-update charts & KPIs without rebuilding the deck.
+- **Cross-App Handoff (`Import from Suite`):** Pull sanitized dossiers straight from **App #1 (`RFP Architect`)** and **App #2 (`AccountPilot`)** into a customer-ready pitch deck in 1 click (strips internal margins/COGS automatically).
+
+### E. Dual-Mode 3-Format Deliverables (`Client-Safe` vs `Internal Presenter`)
+| Format | `Client-Safe` (`?mode=client`, default) | `Internal Presenter` (`?mode=internal`) |
+|---|---|---|
+| **PowerPoint (`.pptx`)** | 17 native designs, 10 themes, full-bleed cover scrims, Master DNA inheritance, auto-paginated tables, **ZERO speaker notes / raw SQL / LLM metadata** | Adds speaker notes, `sql_provenance`, verification badges & **Internal Fact-Check Scorecard** slide |
+| **16:9 Visual PDF (`.pdf`)** | **True `13.333" × 7.5"` landscape slide deck** w/ 2× supersampled charts, Mermaid diagrams & cinematic visuals — **ZERO notes / raw SQL** | Adds presenter cue strip & **Internal Fact-Check & Notes Appendix** |
+| **Interactive HTML (`.html`)** | **100% offline** standalone deck (zero CDN links), SVG + HD PNG charts, Overview Grid (`G`), Fullscreen (`F`), `@media print` 16:9 — **ZERO notes/SQL in View Source** | Adds **`N` Presenter Notes Drawer**, verification badges & SQL provenance |
 
 ---
 
-## 4. Local Setup & Verification
+## 4. Key API Endpoints (v3.0)
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `GET`/`POST`/`DELETE` | `/api/v1/recipes`, `/recipes/clone-pptx`, `/recipes/{id}` | 10 Built-In Playbooks + `.pptx` Structure Cloning |
+| `GET`/`POST`/`DELETE` | `/api/v1/assets`, `/assets/upload`, `/assets/{id}` | 18 Curated Cinematic Artworks + User Image Library |
+| `POST` | `/api/v1/decks/{id}/slides/{n}/generate-visual` | AI Image Gen (Imagen 3 / Gemini / OpenAI) + Procedural HD fallback |
+| `POST` | `/api/v1/decks/{id}/refresh-data` | 1-Click QBR Excel/CSV refresh re-running DuckDB slide SQL |
+| `GET`/`POST` | `/api/v1/handoff/sources`, `/handoff/import` | Cross-App Handoff from `RFP Architect` & `AccountPilot` |
+| `GET`/`POST` | `/api/v1/company/template/inspect`, `/company/template` | Corporate `.pptx` Master DNA extraction & caching |
+| `POST` | `/api/v1/decks/intake`, `/briefing`, `/discuss`, `/outline/generate`, `/generate-stream` | Recipe-aware Smart Multi-Model SSE pipeline with 12s heartbeats |
+| `GET` | `/api/v1/decks/{id}/export/{pptx\|pdf\|html}?mode=client\|internal` | Dual-Mode Boardroom Deliverable Exports |
 
-### Step 1 — One-Time Supabase Table Setup (Shared Suite)
-Run [`docs/supabase_schema_deck.sql`](docs/supabase_schema_deck.sql) once inside the Supabase SQL Editor for your `enterprise-ai-suite` project.
+---
 
-### Step 2 — Backend (FastAPI + DuckDB)
+## 5. Verification Status (v3.0)
+- **Backend Suite:** `15/15 pytest PASSED` (`test_deck_suite.py` 4 + `test_deck_v2_suite.py` 6 + `test_deck_v3_suite.py` 5) covering Indonesian currency parsing, messy Excel row-7 headers + `TOTAL` strip, Smart Multi-Model routing, 10 recipes + `.pptx` cloning, 18 artworks + AI visual generator, Master DNA analyzer, Cross-App Handoff, 1-Click QBR refresh, and zero client-mode leaks across all 17 layouts & 10 themes.
+- **Frontend Build:** `npm run build` **0 errors** (TypeScript / ESLint / Next.js static export).
+- **Hygiene & Privacy:** Zero leaked keys, zero employer references, zero external font CDN fetches, custom portalized `StyledSelect`.
+
+---
+
+## 6. Local Setup & Run
+
+### Backend (FastAPI + DuckDB + PyMuPDF + Pillow)
 ```powershell
 cd backend
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -r requirements.txt
-.\.venv\Scripts\pytest.exe -v
+.\.venv\Scripts\python.exe -m pytest -v
 .\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
 ```
 
-### Step 3 — Frontend (Next.js 15)
+### Frontend (Next.js 15 + Tailwind v4 + Framer Motion + Recharts)
 ```powershell
 cd frontend
 npm install
@@ -81,4 +110,4 @@ npm run build
 npm run dev
 ```
 
-Open `http://localhost:3000`.
+Open `http://localhost:3000`. Press **`Ctrl+K`** for Command Palette, **`F`** for Fullscreen Theater Mode inside Slide Studio.

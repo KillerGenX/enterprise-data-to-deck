@@ -28,7 +28,7 @@ from pypdf import PdfReader
 
 from app.core.config import Settings, get_settings
 from app.core.llm_provider import LiveLLMClient
-from app.schemas.deck import SellerCatalogItemCreate, SellerCompanyProfile
+from app.schemas.deck import MasterTemplateProfile, SellerCatalogItemCreate, SellerCompanyProfile
 from app.services.shared_suite_store import SharedSuiteBridge
 
 DEMO_SELLER_PROFILE = SellerCompanyProfile(
@@ -175,6 +175,7 @@ class SellerContextStore:
                     updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS seller_company_docs (
+                    category TEXT DEFAULT 'general',
                     doc_id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL,
                     filename TEXT NOT NULL,
@@ -184,6 +185,7 @@ class SellerContextStore:
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS seller_kb_chunks (
+                    category TEXT DEFAULT 'general',
                     chunk_id TEXT PRIMARY KEY,
                     doc_id TEXT NOT NULL,
                     user_id TEXT NOT NULL,
@@ -203,6 +205,14 @@ class SellerContextStore:
                 );
                 """
             )
+            for stmt in (
+                "ALTER TABLE seller_company_docs ADD COLUMN category TEXT NOT NULL DEFAULT 'general'",
+                "ALTER TABLE seller_kb_chunks ADD COLUMN category TEXT NOT NULL DEFAULT 'general'",
+            ):
+                try:
+                    conn.execute(stmt)
+                except sqlite3.OperationalError:
+                    pass
 
     def _sb_headers(self, access_token: str) -> dict[str, str]:
         return {
@@ -375,6 +385,7 @@ class SellerContextStore:
         filename: str,
         raw: bytes,
         access_token: str = "",
+        category: str = "general",
     ) -> dict[str, Any]:
         pages_pairs, page_count = extract_document_pages(filename, raw)
         doc_id = f"cdoc-{uuid.uuid4().hex[:10]}"
@@ -395,6 +406,7 @@ class SellerContextStore:
                         "page_number": pno,
                         "content": sub,
                         "created_at": now,
+                        "category": category,
                     }
                 )
                 if len(chunks_to_store) >= 120:
@@ -415,24 +427,25 @@ class SellerContextStore:
                     "page_number": 1,
                     "content": fallback_txt,
                     "created_at": now,
+                        "category": category,
                 }
             )
 
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO seller_company_docs (doc_id, user_id, filename, source_type, page_count, extracted_text, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO seller_company_docs (doc_id, user_id, filename, source_type, page_count, extracted_text, created_at, category)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (doc_id, user_id, filename, ext, max(1, page_count), full_text, now),
+                (doc_id, user_id, filename, ext, max(1, page_count), full_text, now, category),
             )
             conn.executemany(
                 """
-                INSERT INTO seller_kb_chunks (chunk_id, doc_id, user_id, filename, page_number, content, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO seller_kb_chunks (chunk_id, doc_id, user_id, filename, page_number, content, created_at, category)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
-                    (c["chunk_id"], c["doc_id"], c["user_id"], c["filename"], c["page_number"], c["content"], c["created_at"])
+                    (c["chunk_id"], c["doc_id"], c["user_id"], c["filename"], c["page_number"], c["content"], c["created_at"], category)
                     for c in chunks_to_store
                 ],
             )
@@ -474,6 +487,7 @@ class SellerContextStore:
             "synced_to_supabase": synced_chunks,
             "preview": chunks_to_store[0]["content"][:280],
             "created_at": now,
+                        "category": category,
         }
 
     def delete_company_document(self, user_id: str, doc_id: str, access_token: str = "") -> bool:
@@ -570,63 +584,27 @@ class SellerContextStore:
         query: str,
         access_token: str = "",
         top_k: int = 8,
+        category: str = "",
     ) -> list[dict[str, Any]]:
-        all_chunks = self._load_all_chunks(user_id, access_token=access_token)
-        if not all_chunks:
-            return []
-        q_tokens = _tokenize(query)
-        if not q_tokens:
-            return [{**c, "score": 1.0} for c in all_chunks[:top_k]]
-
-        n_docs = len(all_chunks)
-        df: Counter[str] = Counter()
-        chunk_tokens_list: list[Counter[str]] = []
-        for ch in all_chunks:
-            toks = Counter(_tokenize(f"{ch['filename']} {ch['content']}"))
-            chunk_tokens_list.append(toks)
-            for t in toks:
-                df[t] += 1
-
-        q_lower = query.lower().strip()
-        scored: list[tuple[float, dict[str, Any]]] = []
-        for ch, tf in zip(all_chunks, chunk_tokens_list):
-            score = 0.0
-            for qt in q_tokens:
-                freq = tf.get(qt, 0)
-                if freq > 0:
-                    idf = math.log((n_docs + 1.0) / (df[qt] + 0.5)) + 1.0
-                    score += idf * (1.0 + math.log(freq))
-                else:
-                    for tk in tf:
-                        if len(qt) >= 4 and (qt in tk or tk in qt):
-                            score += 0.45
-                            break
-            if len(q_lower) >= 4 and q_lower in ch["content"].lower():
-                score += 3.0
-            scored.append((round(score, 2), ch))
-
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        matched = [{**ch, "score": sc} for sc, ch in scored if sc > 0][:top_k]
-        if matched:
-            return matched
-        picked: list[dict[str, Any]] = []
-        seen_docs: set[str] = set()
-        for _, ch in scored:
-            if ch["doc_id"] not in seen_docs or len(picked) < top_k:
-                picked.append({**ch, "score": 0.1})
-                seen_docs.add(ch["doc_id"])
-            if len(picked) >= top_k:
-                break
-        return picked
-
-    def get_company_docs_prompt_context(
-        self,
-        user_id: str,
-        query: str = "",
-        access_token: str = "",
-        top_k: int = 8,
-    ) -> str:
-        hits = self.search_kb_chunks(user_id, query=query, access_token=access_token, top_k=top_k)
+        from app.services.hybrid_rag import HybridRagStore
+        hrag = HybridRagStore(db_path=self.db_path, settings=self.settings)
+        # Delegate to hybrid rag
+        local_chunks = self._load_all_chunks(user_id, access_token=access_token)
+        hits = hrag.search_company_kb_hybrid(
+            user_id=user_id,
+            query=query,
+            access_token=access_token,
+            category=category,
+            top_k=top_k,
+            local_chunks=local_chunks,
+        )
+        # Ensure returned dicts contain "content"
+        for hit in hits:
+            if "content" not in hit:
+                hit["content"] = hit.get("text") or ""
+        return hits
+    def get_company_docs_prompt_context(self, user_id: str, query: str = "", access_token: str = "", top_k: int = 8) -> str:
+        hits = self.search_kb_chunks(user_id, query=query, access_token=access_token, top_k=top_k, category="")
         if not hits:
             return ""
         return "\n".join(f"- [{h['filename']} · Hal {h['page_number']}]: {h['content'][:680]}" for h in hits)
@@ -843,3 +821,96 @@ class SellerContextStore:
             if s.get("service_id") not in seen:
                 merged.append(s)
         return merged, ("local+supabase" if local_skus and src == "supabase_live" else ("local_saved" if local_skus else src))
+
+    def answer_kb_question(self, user_id: str, question: str, category: str = "", user_creds: dict[str, str] | None = None, access_token: str = "", execution_mode: str = "free_python") -> dict[str, Any]:
+        hits = self.search_kb_chunks(user_id, query=question, access_token=access_token, top_k=6, category=category)
+        if not hits:
+            return {"answer": "Tidak ditemukan konteks yang relevan di Knowledge Base.", "sources": []}
+        
+        ctx = "\n".join(f"- [{h['filename']} · Hal {h['page_number']}]: {h['content'][:680]}" for h in hits)
+        llm = LiveLLMClient()
+        
+        sys_prompt = "Kamu adalah AI Assistant untuk RAG Q&A. Jawab pertanyaan HANYA berdasarkan konteks dokumen yang diberikan. Jika tidak ada di konteks, bilang tidak tahu."
+        usr_prompt = f"Konteks:\n{ctx}\n\nPertanyaan: {question}"
+        
+        if execution_mode == "live_byok" and llm.is_live_ready(user_creds or {}):
+            answer, _ = llm.generate_text(sys_prompt, usr_prompt, user_creds=user_creds)
+        else:
+            answer = "Jawaban mock RAG karena mode free_python."
+            
+        return {
+            "answer": answer,
+            "sources": [{"filename": h["filename"], "page": h.get("page_number", 1)} for h in hits]
+        }
+
+    def save_company_template(self, user_id: str, filename: str, raw_bytes: bytes) -> str:
+        tpl_dir = self.settings.template_dir / "company"
+        tpl_dir.mkdir(parents=True, exist_ok=True)
+        safe_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", (user_id or "user").strip()) or "user"
+        raw_name = Path(filename or "template.pptx").name
+        safe_file = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_name).strip("._") or "template.pptx"
+        if not safe_file.lower().endswith(".pptx"):
+            safe_file = f"{safe_file}.pptx"
+        safe_name = f"{safe_uid}_{safe_file}"
+
+        # Clean up previous template(s) and cached profile(s) for this user
+        for existing in list(tpl_dir.iterdir()):
+            if existing.is_file() and (
+                existing.name.startswith(f"{safe_uid}_") or existing.name.startswith(f"{user_id}_")
+            ):
+                if existing.name != safe_name and existing.name != f"{safe_name}.profile.json":
+                    try:
+                        existing.unlink()
+                    except OSError:
+                        pass
+
+        out_path = tpl_dir / safe_name
+        out_path.write_bytes(raw_bytes)
+
+        # Automatically analyze Master Template DNA & cache sidecar profile JSON
+        try:
+            from app.services.pptx_master_analyzer import analyze_pptx_master
+
+            profile = analyze_pptx_master(raw_bytes, filename=filename or safe_file)
+            profile_path = tpl_dir / f"{safe_name}.profile.json"
+            profile_path.write_text(profile.model_dump_json(indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+        return str(out_path)
+
+    def get_company_template_path(self, user_id: str) -> Path | None:
+        tpl_dir = self.settings.template_dir / "company"
+        if not tpl_dir.exists():
+            return None
+        safe_uid = re.sub(r"[^a-zA-Z0-9_-]", "_", (user_id or "user").strip()) or "user"
+        candidates: list[Path] = []
+        for f in tpl_dir.iterdir():
+            if not f.is_file() or f.suffix.lower() != ".pptx":
+                continue
+            if f.name.startswith(f"{safe_uid}_") or f.name.startswith(f"{user_id}_"):
+                candidates.append(f)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return candidates[0]
+
+    def inspect_company_template(self, user_id: str) -> MasterTemplateProfile | None:
+        tpl_path = self.get_company_template_path(user_id)
+        if tpl_path is None or not tpl_path.exists():
+            return None
+        profile_path = tpl_path.with_name(f"{tpl_path.name}.profile.json")
+        if profile_path.exists():
+            try:
+                return MasterTemplateProfile.model_validate_json(profile_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        try:
+            from app.services.pptx_master_analyzer import analyze_pptx_master
+
+            raw_bytes = tpl_path.read_bytes()
+            profile = analyze_pptx_master(raw_bytes, filename=tpl_path.name)
+            profile_path.write_text(profile.model_dump_json(indent=2), encoding="utf-8")
+            return profile
+        except Exception:
+            return None

@@ -27,10 +27,9 @@ _NUMERIC_TYPES = {"DOUBLE", "FLOAT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT",
 
 _FORBIDDEN_SQL_PATTERN = re.compile(
     r"\b("
-    r"DROP|DELETE|INSERT|UPDATE|ALTER|CREATE|REPLACE|TRUNCATE|MERGE|"
-    r"ATTACH|DETACH|COPY|EXPORT|IMPORT|PRAGMA|CALL|LOAD|INSTALL|"
-    r"SET|RESET|GRANT|REVOKE|VACUUM|CHECKPOINT|"
-    r"READ_CSV|READ_CSV_AUTO|READ_PARQUET|READ_JSON|READ_JSON_AUTO|READ_TEXT|GLOB"
+    r"DROP|DELETE|INSERT|UPDATE\s+\w+\s+SET|ALTER|CREATE|TRUNCATE|"
+    r"ATTACH|DETACH|COPY\s+|EXPORT\s+|IMPORT\s+|PRAGMA|INSTALL\s+|LOAD\s+|"
+    r"read_csv|read_parquet|read_json|httpfs|glob\("
     r")\b",
     re.IGNORECASE,
 )
@@ -63,7 +62,7 @@ def _dedupe_identifiers(names: list[str]) -> list[str]:
     return out
 
 
-def _parse_clean_number(value: Any) -> float | None:
+def _parse_clean_number(value: Any, column_has_grouping: bool = False) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -80,21 +79,42 @@ def _parse_clean_number(value: Any) -> float | None:
         negative = True
         text = text[1:-1].strip()
 
-    # Strip common currency prefixes/suffixes and percent signs
-    text = re.sub(r"(?i)\b(rp\.?|idr|usd|sgd|eur)\b", "", text)
-    text = text.replace("$", "").replace("€", "").replace("%", "").replace(" ", "").strip()
+    # Strip trailing ,- or /-
+    text = re.sub(r"[,/]-$", "", text).strip()
+
+    # Strip currency prefix and remember if it had one
+    has_currency = False
+    prefix_match = re.match(r"(?i)^(rp\.?\s*|idr\s*|usd\s*|\$\s*|eur\s*|€\s*)", text)
+    if prefix_match:
+        has_currency = True
+        text = text[len(prefix_match.group(0)):].strip()
+
+    text = text.replace("%", "").replace(" ", "").strip()
     if not text:
         return None
+        
     if text.startswith("-"):
         negative = not negative
         text = text[1:]
     elif text.startswith("+"):
         text = text[1:]
 
+    # Parse scale suffixes
+    scale = 1.0
+    suffix_match = re.search(r"(?i)(miliar|bn|b|m|juta|jt|mn|ribu|rb|k)$", text)
+    if suffix_match:
+        suf = suffix_match.group(1).lower()
+        if suf in {"miliar", "bn", "b", "m"}:
+            scale = 1e9
+        elif suf in {"juta", "jt", "mn"}:
+            scale = 1e6
+        elif suf in {"ribu", "rb", "k"}:
+            scale = 1e3
+        text = text[:suffix_match.start()].strip()
+
     if not re.match(r"^[0-9.,]+$", text):
         return None
 
-    # Disambiguate Indonesian/European (1.250.000,50) vs US (1,250,000.50) formats
     if "." in text and "," in text:
         if text.rfind(",") > text.rfind("."):
             normalized = text.replace(".", "").replace(",", ".")
@@ -102,14 +122,13 @@ def _parse_clean_number(value: Any) -> float | None:
             normalized = text.replace(",", "")
     elif "." in text:
         parts = text.split(".")
-        if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3 and len(parts[0]) >= 1):
-            # Likely thousands separator (e.g. 1.250.000 or 12.500)
+        if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3 and (column_has_grouping or has_currency)):
             normalized = text.replace(".", "")
         else:
             normalized = text
     elif "," in text:
         parts = text.split(",")
-        if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3 and len(parts[0]) >= 1):
+        if len(parts) > 2 or (len(parts) == 2 and len(parts[1]) == 3 and len(parts[0]) >= 1 and (column_has_grouping or has_currency)):
             normalized = text.replace(",", "")
         else:
             normalized = text.replace(",", ".")
@@ -117,7 +136,7 @@ def _parse_clean_number(value: Any) -> float | None:
         normalized = text
 
     try:
-        parsed = float(normalized)
+        parsed = float(normalized) * scale
         return -parsed if negative else parsed
     except ValueError:
         return None
@@ -133,6 +152,36 @@ def _ensure_meta_table(conn: duckdb.DuckDBPyConnection) -> None:
         """
     )
 
+
+from datetime import datetime, date
+
+_INDONESIAN_MONTHS = {
+    "januari": "01", "jan": "01", "februari": "02", "feb": "02", "maret": "03", "mar": "03",
+    "april": "04", "apr": "04", "mei": "05", "juni": "06", "jun": "06",
+    "juli": "07", "jul": "07", "agustus": "08", "agu": "08", "september": "09", "sep": "09",
+    "oktober": "10", "okt": "10", "november": "11", "nov": "11", "desember": "12", "des": "12"
+}
+
+def _parse_date(val: Any) -> str | None:
+    if isinstance(val, (datetime, date)):
+        return val.strftime("%Y-%m-%d")
+    if not isinstance(val, str):
+        return None
+    s = val.strip().lower()
+    if re.match(r"^\d{4}-\d{2}-\d{2}(t\d{2}:\d{2}:\d{2})?(z)?$", s):
+        return s[:10]
+    
+    m = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$", s)
+    if m:
+        return f"{m.group(3)}-{int(m.group(2)):02d}-{int(m.group(1)):02d}"
+        
+    m2 = re.match(r"^(\d{1,2})\s+([a-z]+)\s+(\d{4})$", s)
+    if m2:
+        mon = _INDONESIAN_MONTHS.get(m2.group(2))
+        if mon:
+            return f"{m2.group(3)}-{mon}-{int(m2.group(1)):02d}"
+            
+    return None
 
 def _store_rows_as_table(
     conn: duckdb.DuckDBPyConnection,
@@ -157,20 +206,35 @@ def _store_rows_as_table(
     if not normalized_rows:
         return 0
 
-    # Silver layer: infer numeric vs text column types
+    # Silver layer: infer numeric vs text vs date column types
     col_types: list[str] = []
     for ci in range(col_count):
         non_empty = 0
         numeric_ok = 0
+        date_ok = 0
         for row in normalized_rows[:500]:
             val = row[ci]
             if val is None or str(val).strip() == "":
                 continue
             non_empty += 1
-            if _parse_clean_number(val) is not None:
+            if _parse_clean_number(val, column_has_grouping=True) is not None:
                 numeric_ok += 1
-        if non_empty > 0 and (numeric_ok / non_empty) >= 0.80:
-            col_types.append("DOUBLE")
+            elif _parse_date(val) is not None:
+                date_ok += 1
+        
+        if non_empty > 0 and (date_ok / non_empty) >= 0.80:
+            col_types.append("DATE")
+        elif non_empty > 0 and (numeric_ok / non_empty) >= 0.80:
+            # Check if all numerics are integers
+            all_int = True
+            for row in normalized_rows[:500]:
+                val = row[ci]
+                if val is not None and str(val).strip() != "":
+                    num = _parse_clean_number(val, column_has_grouping=True)
+                    if num is not None and int(num) != num:
+                        all_int = False
+                        break
+            col_types.append("BIGINT" if all_int else "DOUBLE")
         else:
             col_types.append("VARCHAR")
 
@@ -181,8 +245,10 @@ def _store_rows_as_table(
             val = row[ci]
             if val is None or str(val).strip() == "":
                 converted.append(None)
-            elif ctype == "DOUBLE":
-                converted.append(_parse_clean_number(val))
+            elif ctype == "DATE":
+                converted.append(_parse_date(val))
+            elif ctype in ("DOUBLE", "BIGINT"):
+                converted.append(_parse_clean_number(val, column_has_grouping=True))
             else:
                 converted.append(str(val).strip()[:400])
         typed_rows.append(tuple(converted))
@@ -201,31 +267,57 @@ def _store_rows_as_table(
 
 
 def _extract_excel_sheets(raw_bytes: bytes, filename: str) -> list[tuple[str, list[str], list[list[Any]]]]:
-    wb = load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
+    use_read_only = len(raw_bytes) > 8 * 1024 * 1024
+    wb = load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=use_read_only)
     stem = sanitize_identifier(Path(filename).stem, fallback="excel")
     extracted: list[tuple[str, list[str], list[list[Any]]]] = []
 
     try:
         for sheet_name in wb.sheetnames[:12]:
             ws = wb[sheet_name]
+            
+            if not use_read_only and hasattr(ws, "merged_cells") and ws.merged_cells:
+                for merged_range in list(ws.merged_cells.ranges):
+                    min_col, min_row, max_col, max_row = merged_range.bounds
+                    top_left_val = ws.cell(row=min_row, column=min_col).value
+                    ws.unmerge_cells(str(merged_range))
+                    for r in range(min_row, max_row + 1):
+                        for c in range(min_col, max_col + 1):
+                            ws.cell(row=r, column=c).value = top_left_val
+
             all_rows: list[list[Any]] = []
-            for row in ws.iter_rows(values_only=True):
-                row_list = list(row)
-                if any(c is not None and str(c).strip() != "" for c in row_list):
-                    all_rows.append(row_list)
+            for row in ws.iter_rows():
+                row_vals = []
+                for cell in row:
+                    v = cell.value
+                    if isinstance(v, float) and abs(v) <= 1.5 and cell.number_format and "%" in cell.number_format:
+                        v = v * 100.0
+                    row_vals.append(v)
+                
+                if any(c is not None and str(c).strip() != "" for c in row_vals):
+                    # Check if total/summary row
+                    non_empty_texts = [str(c).strip().lower() for c in row_vals if c is not None and str(c).strip() != ""]
+                    if non_empty_texts:
+                        first_two = non_empty_texts[:2]
+                        is_total = any(re.match(r"^(total|subtotal|sub\s*total|grand\s*total|jumlah|total\s+keseluruhan)\b", text) for text in first_two)
+                        if not is_total:
+                            all_rows.append(row_vals)
+                
                 if len(all_rows) >= 50000:
                     break
+            
             if len(all_rows) < 2:
                 continue
 
-            # Find best header row in first 5 non-empty rows (row with highest non-empty string cells)
+            # Find best header row in first 15 non-empty rows
             header_idx = 0
             best_score = -1
-            for idx, r in enumerate(all_rows[:5]):
+            for idx, r in enumerate(all_rows[:15]):
                 non_empty = [c for c in r if c is not None and str(c).strip() != ""]
-                str_cells = [c for c in non_empty if isinstance(c, str)]
-                score = len(non_empty) + len(str_cells)
-                if len(non_empty) >= 2 and score > best_score:
+                str_cells = [c for c in non_empty if isinstance(c, str) and len(str(c)) < 50]
+                num_cells = [c for c in non_empty if isinstance(c, (int, float))]
+                score = len(non_empty) + len(str_cells) - (len(num_cells) * 2)
+                if len(non_empty) >= 3 and score > best_score:
                     best_score = score
                     header_idx = idx
 
@@ -331,11 +423,10 @@ def ingest_tabular_file(
     deck_id: str,
     filename: str,
     raw_bytes: bytes,
+    used_table_names: set[str] | None = None,
+    multi_file: bool = False,
 ) -> tuple[list[str], int, str]:
-    """Ingest Excel/CSV/JSON bytes into the deck's persistent DuckDB database.
-
-    Returns `(ingested_table_names, total_rows_loaded, readable_excerpt)`.
-    """
+    """Ingest Excel/CSV/JSON bytes into the deck's persistent DuckDB database."""
     ext = Path(filename).suffix.lower()
     if ext in {".xlsx", ".xlsm"}:
         sheets = _extract_excel_sheets(raw_bytes, filename)
@@ -353,11 +444,28 @@ def ingest_tabular_file(
     ingested_names: list[str] = []
     total_rows = 0
     excerpt_lines: list[str] = []
+    
+    used_tables = used_table_names if used_table_names is not None else set()
 
     conn = duckdb.connect(str(db_path))
     try:
         _ensure_meta_table(conn)
-        for tbl_name, headers, data_rows in sheets:
+        stem = sanitize_identifier(Path(filename).stem, fallback="data")
+        for raw_tbl_name, headers, data_rows in sheets:
+            tbl_name = raw_tbl_name
+            if multi_file or tbl_name in used_tables:
+                if not tbl_name.startswith(stem):
+                    tbl_name = f"{stem}_{tbl_name}"
+            
+            # De-duplicate exactly
+            orig = tbl_name
+            idx = 1
+            while tbl_name in used_tables:
+                tbl_name = f"{orig}_{idx}"
+                idx += 1
+            
+            used_tables.add(tbl_name)
+
             count = _store_rows_as_table(conn, tbl_name, filename, headers, data_rows)
             if count > 0:
                 ingested_names.append(tbl_name)
@@ -405,6 +513,14 @@ def profile_deck_tables(deck_id: str) -> list[DuckDbTableSummary]:
                 meta_map[tname] = fname
         except Exception:
             pass
+            
+        all_table_cols = {}
+        for tbl in tables:
+            try:
+                desc = conn.execute(f'DESCRIBE "{tbl}"').fetchall()
+                all_table_cols[tbl] = set(str(r[0]) for r in desc)
+            except Exception:
+                all_table_cols[tbl] = set()
 
         for tbl in tables:
             row_count = int(conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0] or 0)
@@ -472,36 +588,43 @@ def profile_deck_tables(deck_id: str) -> list[DuckDbTableSummary]:
             if numeric_cols:
                 primary_num = next((c for c in columns if c.name == numeric_cols[0]), None)
                 if primary_num and primary_num.sum_val is not None:
-                    auto_kpis.append(
-                        {
-                            "label": f"Total {primary_num.name.replace('_', ' ').title()}",
-                            "value": _fmt_compact_number(primary_num.sum_val),
-                            "detail": f"Avg {_fmt_compact_number(primary_num.avg_val)} | Max {_fmt_compact_number(primary_num.max_val)}",
-                        }
-                    )
+                    # Ignore id/year cols for sum KPI
+                    is_id = any(k in primary_num.name.lower() for k in ["id", "no", "nomor", "kode", "code", "tahun", "year", "bulan", "month", "nik", "npwp", "phone", "telp", "zip", "index", "idx", "row"])
+                    if not is_id:
+                        auto_kpis.append(
+                            {
+                                "label": f"Total {primary_num.name.replace('_', ' ').title()}",
+                                "value": _fmt_compact_number(primary_num.sum_val),
+                                "detail": f"Avg {_fmt_compact_number(primary_num.avg_val)} | Max {_fmt_compact_number(primary_num.max_val)}",
+                            }
+                        )
             if len(numeric_cols) >= 2:
                 second_num = next((c for c in columns if c.name == numeric_cols[1]), None)
                 if second_num and second_num.avg_val is not None:
-                    auto_kpis.append(
-                        {
-                            "label": f"Avg {second_num.name.replace('_', ' ').title()}",
-                            "value": _fmt_compact_number(second_num.avg_val),
-                            "detail": f"Range {_fmt_compact_number(second_num.min_val)} - {_fmt_compact_number(second_num.max_val)}",
-                        }
-                    )
+                    is_id = any(k in second_num.name.lower() for k in ["id", "no", "nomor", "kode", "code", "tahun", "year", "bulan", "month", "nik", "npwp", "phone", "telp", "zip", "index", "idx", "row"])
+                    if not is_id:
+                        auto_kpis.append(
+                            {
+                                "label": f"Avg {second_num.name.replace('_', ' ').title()}",
+                                "value": _fmt_compact_number(second_num.avg_val),
+                                "detail": f"Range {_fmt_compact_number(second_num.min_val)} - {_fmt_compact_number(second_num.max_val)}",
+                            }
+                        )
             if cat_cols and numeric_cols:
-                top_row = conn.execute(
-                    f'SELECT CAST("{cat_cols[0]}" AS VARCHAR) AS k, SUM("{numeric_cols[0]}") AS total '
-                    f'FROM "{tbl}" WHERE "{cat_cols[0]}" IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 1'
-                ).fetchone()
-                if top_row and top_row[0] is not None:
-                    auto_kpis.append(
-                        {
-                            "label": f"Top {cat_cols[0].replace('_', ' ').title()}",
-                            "value": str(top_row[0])[:28],
-                            "detail": f"{numeric_cols[0].replace('_', ' ')}: {_fmt_compact_number(float(top_row[1] or 0))}",
-                        }
-                    )
+                is_id = any(k in numeric_cols[0].lower() for k in ["id", "no", "nomor", "kode", "code", "tahun", "year", "bulan", "month", "nik", "npwp", "phone", "telp", "zip", "index", "idx", "row"])
+                if not is_id:
+                    top_row = conn.execute(
+                        f'SELECT CAST("{cat_cols[0]}" AS VARCHAR) AS k, SUM("{numeric_cols[0]}") AS total '
+                        f'FROM "{tbl}" WHERE "{cat_cols[0]}" IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 1'
+                    ).fetchone()
+                    if top_row and top_row[0] is not None:
+                        auto_kpis.append(
+                            {
+                                "label": f"Top {cat_cols[0].replace('_', ' ').title()}",
+                                "value": str(top_row[0])[:28],
+                                "detail": f"{numeric_cols[0].replace('_', ' ')}: {_fmt_compact_number(float(top_row[1] or 0))}",
+                            }
+                        )
 
             # Contextual suggested analytical questions
             suggested: list[str] = []
@@ -520,6 +643,61 @@ def profile_deck_tables(deck_id: str) -> list[DuckDbTableSummary]:
             if not suggested:
                 suggested.append(f"Tampilkan 10 baris teratas dari tabel {tbl}")
 
+            # Analytics insights
+            insights = {}
+            if cat_cols and numeric_cols:
+                is_id = any(k in numeric_cols[0].lower() for k in ["id", "no", "nomor", "kode", "code", "tahun", "year", "bulan", "month", "nik", "npwp", "phone", "telp", "zip", "index", "idx", "row"])
+                if not is_id:
+                    top_q = conn.execute(
+                        f'SELECT CAST("{cat_cols[0]}" AS VARCHAR), SUM("{numeric_cols[0]}") '
+                        f'FROM "{tbl}" WHERE "{cat_cols[0]}" IS NOT NULL '
+                        f'GROUP BY 1 ORDER BY 2 DESC LIMIT 1'
+                    ).fetchone()
+                    tot_q = conn.execute(f'SELECT SUM("{numeric_cols[0]}") FROM "{tbl}"').fetchone()
+                    if top_q and tot_q and tot_q[0] and float(tot_q[0]) != 0:
+                        pct = (float(top_q[1] or 0) / float(tot_q[0])) * 100
+                        insights["pareto"] = f"Kategori '{top_q[0]}' dari {cat_cols[0]} berkontribusi sebesar {pct:.1f}% terhadap total {numeric_cols[0]}."
+            
+            # trends
+            date_col = next((c.name for c in columns if c.dtype == "DATE" or any(k in c.name.lower() for k in ["quarter", "month", "year", "tanggal", "date"])), None)
+            if date_col and numeric_cols:
+                is_id = any(k in numeric_cols[0].lower() for k in ["id", "no", "nomor", "kode", "code", "tahun", "year", "bulan", "month", "nik", "npwp", "phone", "telp", "zip", "index", "idx", "row"])
+                if not is_id:
+                    trend_q = conn.execute(
+                        f'SELECT CAST("{date_col}" AS VARCHAR), SUM("{numeric_cols[0]}") '
+                        f'FROM "{tbl}" WHERE "{date_col}" IS NOT NULL '
+                        f'GROUP BY 1 ORDER BY 1 DESC LIMIT 2'
+                    ).fetchall()
+                    if len(trend_q) == 2 and trend_q[1][1] and float(trend_q[1][1]) != 0:
+                        delta = ((float(trend_q[0][1] or 0) - float(trend_q[1][1])) / float(trend_q[1][1])) * 100
+                        dir_str = "naik" if delta >= 0 else "turun"
+                        insights["trends"] = f"{numeric_cols[0].title()} {dir_str} {abs(delta):.1f}% pada {trend_q[0][0]} dibandingkan periode sebelumnya ({trend_q[1][0]})."
+            
+            # anomalies
+            if numeric_cols:
+                n_col = numeric_cols[0]
+                is_id = any(k in n_col.lower() for k in ["id", "no", "nomor", "kode", "code", "tahun", "year", "bulan", "month", "nik", "npwp", "phone", "telp", "zip", "index", "idx", "row"])
+                if not is_id and row_count > 3:
+                    try:
+                        anom_q = conn.execute(
+                            f'WITH stats AS (SELECT AVG("{n_col}") as mu, STDDEV_SAMP("{n_col}") as sigma FROM "{tbl}") '
+                            f'SELECT COUNT(*) FROM "{tbl}", stats WHERE stats.sigma > 0 AND ABS("{n_col}" - stats.mu) / stats.sigma > 2.2'
+                        ).fetchone()
+                        if anom_q and anom_q[0] and int(anom_q[0]) > 0:
+                            insights["anomalies"] = f"Terdapat {anom_q[0]} data anomali (outliers >2.2 std dev) pada kolom {n_col}."
+                    except Exception:
+                        pass
+            
+            # join_candidates
+            joins = []
+            for other_tbl, other_cols in all_table_cols.items():
+                if other_tbl != tbl:
+                    shared = set(c.name for c in columns).intersection(other_cols)
+                    if shared:
+                        joins.append(f"{other_tbl} ({', '.join(shared)})")
+            if joins:
+                insights["join_candidates"] = "Dapat di-join dengan tabel: " + "; ".join(joins)
+
             summaries.append(
                 DuckDbTableSummary(
                     table_name=tbl,
@@ -530,6 +708,7 @@ def profile_deck_tables(deck_id: str) -> list[DuckDbTableSummary]:
                     preview_rows=preview_rows,
                     auto_kpis=auto_kpis[:4],
                     suggested_questions=suggested[:3],
+                    analytics_insights=insights,
                 )
             )
     finally:
@@ -542,14 +721,18 @@ def validate_readonly_sql(sql: str) -> str:
     cleaned = (sql or "").strip()
     cleaned = re.sub(r"^```(?:sql)?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*```$", "", cleaned).strip()
-    cleaned = cleaned.rstrip(";").strip()
-    if not cleaned:
+    
+    no_comments = re.sub(r"--.*?(?:\n|$)", "\n", cleaned)
+    no_comments = re.sub(r"/\*.*?\*/", "", no_comments, flags=re.DOTALL)
+    no_comments = no_comments.strip()
+    
+    if not no_comments:
         raise ValueError("Query SQL tidak boleh kosong.")
-    if ";" in cleaned:
+    if re.search(r";\s*\S", no_comments):
         raise ValueError("Multi-statement SQL diblokir demi keamanan (hanya 1 query SELECT/WITH).")
-    if not re.match(r"^(SELECT|WITH)\b", cleaned, flags=re.IGNORECASE):
+    if not re.match(r"^(SELECT|WITH)\b", no_comments, flags=re.IGNORECASE):
         raise ValueError("Hanya query read-only SELECT atau WITH yang diizinkan di DuckDB Explorer.")
-    if _FORBIDDEN_SQL_PATTERN.search(cleaned):
+    if _FORBIDDEN_SQL_PATTERN.search(no_comments):
         raise ValueError("Query ditolak: operasi DDL/DML/filesystem tidak diizinkan.")
     return cleaned
 
@@ -743,6 +926,62 @@ def seed_demo_duckdb(deck_id: str) -> list[DuckDbTableSummary]:
     return profile_deck_tables(deck_id)
 
 
+def export_tables_snapshot(deck_id: str, max_rows_per_table: int = 2000) -> dict[str, list[dict[str, Any]]]:
+    db_path = _deck_db_path(deck_id)
+    if not db_path.exists():
+        return {}
+    
+    snapshot: dict[str, list[dict[str, Any]]] = {}
+    conn = duckdb.connect(str(db_path), read_only=True)
+    try:
+        tables = [
+            row[0] for row in conn.execute("SHOW TABLES").fetchall()
+            if row[0] != "_deck_meta_tables"
+        ]
+        for tbl in tables:
+            rows_raw = conn.execute(f'SELECT * FROM "{tbl}" LIMIT {max_rows_per_table}').fetchall()
+            cols = [d[0] for d in conn.execute(f'SELECT * FROM "{tbl}" LIMIT 0').description]
+            tbl_rows = []
+            for r in rows_raw:
+                row_dict = {}
+                for i, v in enumerate(r):
+                    if isinstance(v, float):
+                        row_dict[cols[i]] = round(v, 2)
+                    elif hasattr(v, "isoformat"):
+                        row_dict[cols[i]] = v.isoformat()
+                    else:
+                        row_dict[cols[i]] = v
+                tbl_rows.append(row_dict)
+            snapshot[tbl] = tbl_rows
+    except Exception:
+        pass
+    finally:
+        conn.close()
+    return snapshot
+
+def ensure_deck_duckdb_hydrated(deck_id: str, snapshot: dict[str, list[dict[str, Any]]] | None) -> bool:
+    if not snapshot:
+        return False
+    db_path = _deck_db_path(deck_id)
+    if db_path.exists():
+        return True
+
+    conn = duckdb.connect(str(db_path))
+    try:
+        _ensure_meta_table(conn)
+        for tbl, rows in snapshot.items():
+            if not rows:
+                continue
+            cols = list(rows[0].keys())
+            _store_rows_as_table(
+                conn, tbl, f"{tbl}_snapshot.csv", cols, 
+                [[r.get(c) for c in cols] for r in rows]
+            )
+        return True
+    except Exception:
+        return False
+    finally:
+        conn.close()
 def delete_deck_duckdb(deck_id: str) -> None:
     db_path = _deck_db_path(deck_id)
     for p in (db_path, Path(f"{db_path}.wal")):
