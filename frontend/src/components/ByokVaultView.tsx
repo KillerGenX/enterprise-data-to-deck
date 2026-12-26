@@ -48,7 +48,8 @@ interface ByokVaultViewProps {
   onClear: () => Promise<void>;
 }
 
-const OPENAI_PRESETS = [
+const OPENAI_PRESETS: Array<{ label: string; url: string; defaultModel?: string }> = [
+  { label: "Enterprise AI Gateway (Local :8004)", url: "http://127.0.0.1:8004/v1", defaultModel: "gateway-auto" },
   { label: "OpenAI", url: "https://api.openai.com/v1" },
   { label: "OpenRouter", url: "https://openrouter.ai/api/v1" },
   { label: "Groq", url: "https://api.groq.com/openai/v1" },
@@ -465,7 +466,10 @@ export default function ByokVaultView({
                               <button
                                 key={p.label}
                                 type="button"
-                                onClick={() => setOpenaiBaseUrl(p.url)}
+                                onClick={() => {
+                                  setOpenaiBaseUrl(p.url);
+                                  if (p.defaultModel) setOpenaiModel(p.defaultModel);
+                                }}
                                 className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
                                   active
                                     ? "bg-[var(--accent-soft)] text-[var(--accent-strong)]"

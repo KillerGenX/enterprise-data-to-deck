@@ -75,6 +75,18 @@ def _is_safe_public_url(raw_url: str) -> tuple[bool, str]:
     return True, "ok"
 
 
+def _is_safe_llm_endpoint_url(raw_url: str) -> tuple[bool, str]:
+    """Allow public URLs plus ONLY the local Enterprise AI Gateway (:8004) for OpenAI-compatible calls."""
+    try:
+        parsed = urlparse(raw_url.strip())
+    except Exception:
+        return False, "invalid URL format"
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme == "http" and host in ("127.0.0.1", "localhost") and parsed.port == 8004:
+        return True, "ok (local Enterprise AI Gateway :8004)"
+    return _is_safe_public_url(raw_url)
+
+
 def _fmt_ctx(tokens: Any) -> str:
     try:
         n = int(tokens)
@@ -309,7 +321,7 @@ def discover_available_models(
         return results
 
     base = (openai_base_url or "https://api.openai.com/v1").strip().rstrip("/")
-    safe, reason = _is_safe_public_url(base)
+    safe, reason = _is_safe_llm_endpoint_url(base)
     if not safe:
         raise ValueError(f"Blocked Base URL ({reason}). Provide a valid public https:// API endpoint.")
 
@@ -931,7 +943,7 @@ class LiveLLMClient:
             else:
                 # OpenAI-compatible /images/generations
                 base = (base_url or "https://api.openai.com/v1").strip().rstrip("/")
-                safe, reason = _is_safe_public_url(base)
+                safe, reason = _is_safe_llm_endpoint_url(base)
                 if not safe:
                     msg = f"Blocked image Base URL ({reason})."
                     meta["error"] = msg
